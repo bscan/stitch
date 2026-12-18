@@ -2,7 +2,20 @@
 
 ## 0.0.11
 
+- **SVN property changes show up in history.** A revision that changed only a file's properties (`svn:eol-style`, `svn:keywords`, `svn:executable`, custom ones) is marked "properties only", and clicking it shows the properties before and after instead of an empty diff. When the text changed too, the row says "+ properties" and right-click → **Diff Properties** shows them. A commit's multi-diff editor adds a "*file* (properties)" entry for each file whose properties changed. **Copy Diff** adds a "Property changes on:" section to each file, as `svn diff -c` prints it. A folder or working-copy history lists folders whose properties changed (`svn:mergeinfo`, `svn:ignore`) under the commit; Stitch can't show their values. Such a commit used to say only "No files changed (properties only)".
+- **Text added or removed** finds changes to the number of occurrences of a literal string in a file, including code that's gone. SVN reuses the batched line-history search.
+- **Date range** filters files, folders and working copies by one day, an inclusive range or an open-ended range in local time. On SVN a search ends at the range's first day instead of offering to search further back.
+- **Back and Forward** in the history title revisit files you had open and previous scopes, filters, starting branches and changed-file histories. Going back to another file holds its history until you clear it. A view that failed to load isn't a step.
+- **Show File History** on a changed file opens its unfiltered history, including newer and incoming changes. Deleted files open at the last version before deletion.
+- **Compare with incoming changes**: click the working-copy separator to compare against server HEAD or Git upstream in one diff.
+- **Incoming filter results** now flag a truncated SVN page even when it has no matches. A revision found in the incoming list no longer gets a contradictory missing-revision message.
+- **Filter to one revision or commit.** The Filter button has a new **Revision…** (SVN: `1234` or `r1234`) or **Commit…** (Git: a hash, or its first 4 or more digits) entry. The history then shows just that revision, if it changed the file, folder or working copy shown (and the lines, with a line filter). On SVN, a revision your working copy doesn't have yet shows in the incoming list. It combines with the author and message filters. You can look up Git merges by hash and follow SVN folders back through copies and renames.
+- **SVN line history searches harder.** Each search now looks through up to 1000 revisions before it pauses (or until it has a page of matches, reaches the revision that added the lines, or 10 seconds pass). It used to pause about 20 revisions after its first match, which could hide older changes to the lines.
 - **Clearer row when a search pauses.** It used to say "No older revisions changed these lines back to r18", which read like the end. It now says **Search further back…** with "searched back to r18" beside it; the end of a search still says there's nothing older.
+- **"Copy Revision" is now "Copy Revision Number" (SVN) or "Copy Commit Hash" (Git)** in the right-click menu, to say what it copies.
+- **Copy Diff on a whole commit.** In a folder or working-copy history, right-click a commit and **Copy Diff** copies its details and the diff of every file it changed (it used to be only on files and on file-history commits). SVN diffs include moves, copies and empty files even when the text stays the same.
+- **The Filter button works with no file open** (or with a file outside git and SVN). It used to say "Open a file under git or SVN first."; it now lets you pick a workspace folder (each root of a multi-root workspace) or another working copy in the workspace.
+- **Fixed: files an SVN merge added showed the wrong diff.** Under a merge's "Changed files", a file the branch added and then edited had the "added" icon, but clicking it showed only the later edit. svn records such a file as a copy from the branch at the revision that added it. It now opens as a new file. A file the merge replaced shows as modified, compared with the version before the merge.
 
 ## 0.0.10
 

@@ -1,11 +1,13 @@
-// "Copy Diff": a commit's message and details plus a unified diff of one file,
-// as text for the clipboard. Pure functions (no vscode), so they're unit-tested.
+// "Copy Diff": a commit's message and details plus a unified diff of one file
+// (or, for folder and repository histories, of every file it changed), as text
+// for the clipboard. Pure functions (no vscode), so they're unit-tested.
 //
 // The diff is computed here rather than asked of git or the server: SVN has no
 // binary to ask, and git's `diff` isn't on the read-only allowlist. Both
 // backends already serve file content at a revision, which is all this needs.
 
 import { Commit, Side } from "../backend";
+import type { Props } from "../svn/props";
 
 export type Vcs = "git" | "svn";
 
@@ -185,6 +187,8 @@ export function unifiedHunks(oldText: string, newText: string, context = CONTEXT
 export interface SideText {
   side: Side;
   text: string | undefined;
+  /** svn: the file's properties, when the commit changed them (then both sides have them). */
+  props?: Props;
 }
 
 export interface DiffInput {
@@ -266,15 +270,63 @@ function svnHeader(c: Commit, tz?: number): string {
   return [RULE, `r${c.rev} | ${c.author} | ${svnDate(c.date, tz)} | ${n} line${n === 1 ? "" : "s"}`, "", msg, RULE].join("\n") + "\n";
 }
 
+/** A property value as text: UTF-8, or (not UTF-8) one character per byte, as file contents are decoded. */
+export function propText(value: Uint8Array): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(value);
+  } catch {
+    return Buffer.from(value).toString("latin1");
+  }
+}
+
+/** svn orders properties by name, byte by byte. */
+const byName = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * `svn diff`'s "Property changes on: <path>" section for two property lists, or ""
+ * when they're the same. Each changed property is Added, Deleted or Modified, by name,
+ * with a unified diff of its value ("## … ##" hunks, "\ No newline at end of property").
+ * Unlike svn, svn:mergeinfo is diffed as text, not summarized as "Merged /branch:r5-7".
+ */
+export function propsSection(path: string, left: Props, right: Props): string {
+  const names = [...new Set([...left.keys(), ...right.keys()])].sort(byName);
+  const out: string[] = [];
+  for (const name of names) {
+    const a = left.get(name);
+    const b = right.get(name);
+    if (a && b && Buffer.from(a).equals(Buffer.from(b))) continue;
+    out.push(`${!a ? "Added" : !b ? "Deleted" : "Modified"}: ${name}`);
+    for (const line of unifiedHunks(a ? propText(a) : "", b ? propText(b) : "").split("\n")) {
+      if (line === "") continue;
+      if (line.startsWith("@@ ")) out.push(line.replace(/^@@ (.*) @@$/, "## $1 ##"));
+      else if (line === "\\ No newline at end of file") out.push("\\ No newline at end of property");
+      else out.push(line);
+    }
+  }
+  if (out.length === 0) return "";
+  return [`Property changes on: ${path}`, "_".repeat(67), ...out].join("\n") + "\n";
+}
+
+/** Whether the two sides' properties differ (both must be known). */
+function propsDiffer(left: SideText, right: SideText): boolean {
+  return !!(left.props && right.props) && propsSection("", left.props, right.props) !== "";
+}
+
 function svnPatch(left: SideText, right: SideText): string {
   const label = (s: SideText) => `${strip(s.side.path)}\t(${s.side.kind === "rev" ? `revision ${s.side.rev}` : "nonexistent"})`;
-  const lines = [`Index: ${strip(right.side.path)}`, "=".repeat(67)];
+  const path = strip(right.side.path);
+  const lines = [`Index: ${path}`, "=".repeat(67)];
+  let text: string;
   if (left.text === undefined || right.text === undefined) {
     lines.push("Cannot display: file marked as a binary type.");
-    return lines.join("\n") + "\n";
+    text = lines.join("\n") + "\n";
+  } else {
+    lines.push(`--- ${label(left)}`, `+++ ${label(right)}`);
+    text = lines.join("\n") + "\n" + unifiedHunks(left.text, right.text);
   }
-  lines.push(`--- ${label(left)}`, `+++ ${label(right)}`);
-  return lines.join("\n") + "\n" + unifiedHunks(left.text, right.text);
+  // svn: a blank line, then the property changes.
+  const props = left.props && right.props ? propsSection(path, left.props, right.props) : "";
+  return props ? `${text}\n${props}` : text;
 }
 
 /** The commit's details and message, a blank line, then the file's diff. */
@@ -283,6 +335,40 @@ export function formatDiff(input: DiffInput): string {
   return vcs === "git"
     ? `${gitHeader(commit, tzOffset)}\n${gitPatch(left, right)}`
     : `${svnHeader(commit, tzOffset)}\n${svnPatch(left, right)}`;
+}
+
+export interface CommitDiffInput {
+  vcs: Vcs;
+  commit: Commit;
+  /** Each changed file's two sides, in the order to print them. */
+  files: { left: SideText; right: SideText }[];
+  /** Files the commit changed that aren't in `files` (svn lists at most 100 per revision). */
+  omitted?: number;
+  /** svn: folders whose properties the commit changed; their values aren't known, so a note names them. */
+  folderProps?: string[];
+  tzOffset?: number;
+}
+
+/**
+ * The commit's details and message once, then every file's diff, as `git show`
+ * or `svn log` + `svn diff -c` print a whole commit. Skip SVN files whose text and
+ * properties (when known) are the same, but keep path and existence changes.
+ */
+export function formatCommitDiff(input: CommitDiffInput): string {
+  const { vcs, commit, files, omitted, folderProps, tzOffset } = input;
+  const header = vcs === "git" ? gitHeader(commit, tzOffset) : svnHeader(commit, tzOffset);
+  const patches = files
+    .filter(({ left, right }) => {
+      if (vcs === "git" || left.side.kind !== right.side.kind || left.side.path !== right.side.path) return true;
+      return left.text === undefined || right.text === undefined || left.text !== right.text || propsDiffer(left, right);
+    })
+    .map(({ left, right }) => (vcs === "git" ? gitPatch(left, right) : svnPatch(left, right)));
+  let note = omitted ? `\n(${omitted} more file${omitted === 1 ? "" : "s"} changed in this commit, not listed by the server)\n` : "";
+  if (folderProps?.length) {
+    const names = folderProps.map((d) => (d === "" ? "/" : d)).join(", ");
+    note += `\n(Properties of ${folderProps.length === 1 ? "the folder" : "the folders"} ${names} changed too; Stitch can't show folder properties.)\n`;
+  }
+  return `${header}\n${patches.join("")}${note}`;
 }
 
 /** 1-based, inclusive line numbers. */

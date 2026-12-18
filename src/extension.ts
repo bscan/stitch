@@ -5,20 +5,27 @@ import { Loader, RevisionFileSystem, SCHEME, sideUri } from "./content";
 import { GitError, gitFetch, GitOptions } from "./git/exec";
 import { fetchBlockedReason, readMounts } from "./git/fetchPolicy";
 import { GitRepo, LogQuery } from "./git/gitBackend";
-import { describeError } from "./errors";
-import { CommitNode, Held, HistoryView, Node, scopedFiles, Target } from "./history/historyView";
+import { describeError, isCancelled } from "./errors";
+import { CommitNode, Held, HistoryView, Node, scopedFiles, scopedPropDirs, Target } from "./history/historyView";
 import { fetchNote, staleFetchMs } from "./history/format";
-import { decodeText, formatDiff, mapRange, SideText, textLines } from "./history/patch";
+import { changedFileSpec, HistoryNavigation, Location, newerSvnPath } from "./history/navigation";
+import { decodeText, formatCommitDiff, formatDiff, mapRange, SideText, textLines } from "./history/patch";
 import {
+  dateRangeText,
   endText,
   Filters,
   filterSummary,
+  parseDateRange,
+  parseRevision,
+  revisionText,
   folderScope,
   FollowMode,
   hasFilters,
   HistorySpec,
   normalSpec,
+  relPath as scopePath,
   releasedBy,
+  samePath,
   sameSpec,
   Scope,
   scopeContains,
@@ -38,11 +45,15 @@ import { SvnNode } from "./svn/types";
 import { closeWcDb } from "./svn/wcdb";
 import { SvnSource, svnDisplayPath } from "./svn/svnHistory";
 import { mapRepoUrl } from "./svn/urlMap";
+import { Props, renderProps } from "./svn/props";
 
 const config = () => vscode.workspace.getConfiguration("stitch");
 const timeoutMs = () => config().get<number>("timeoutMs") ?? 15000;
 /** Minimum time between automatic server queries for one file (and retries after a failure). */
 const svnIntervalMs = () => Math.max(0, config().get<number>("svn.refreshInterval") ?? 60) * 1000;
+
+/** Appended to a file's path for its property diff tab ("a.txt (properties)"). */
+const PROPS_SUFFIX = " (properties)";
 
 function gitOptions(): GitOptions {
   return { gitPath: config().get<string>("git.path") || "git", timeoutMs: timeoutMs() };
@@ -124,7 +135,11 @@ export function activate(context: vscode.ExtensionContext): void {
     const key = `${specKey(spec)}|${info.rootUrl}|${reposPath}|${peg}`;
     let src = svnSources.get(key);
     if (src) svnSources.delete(key); // re-inserted below: most recently used last
-    src ??= new SvnSource(dav, info, root, reposPath, peg, svnIntervalMs, { folder: spec.scope.kind !== "file", filters: spec.filters });
+    src ??= new SvnSource(dav, info, root, reposPath, peg, svnIntervalMs, {
+      folder: spec.scope.kind !== "file",
+      historical: !!spec.at,
+      filters: spec.filters,
+    });
     svnSources.set(key, src);
     if (svnSources.size > 30) svnSources.delete(svnSources.keys().next().value as string);
     return src;
@@ -153,7 +168,7 @@ export function activate(context: vscode.ExtensionContext): void {
   /** Whether the current file's history view shows the Fetch button. */
   const setCanFetch = (on: boolean) => void vscode.commands.executeCommand("setContext", "stitch.canFetch", on);
   const updateCanFetch = async (t: Target) => {
-    const ok = t.source instanceof GitSource && vscode.workspace.isTrusted && !(await fetchBlocked(t.source.repo));
+    const ok = !t.spec?.at && t.source instanceof GitSource && vscode.workspace.isTrusted && !(await fetchBlocked(t.source.repo));
     if (history.current === t) setCanFetch(ok);
   };
   let fetching = false;
@@ -165,7 +180,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * the incoming commits are, not about the button.
    */
   const updateFetchNote = async (t: Target) => {
-    if (!(t.source instanceof GitSource)) return;
+    if (t.spec?.at || !(t.source instanceof GitSource)) return;
     const src = t.source;
     let note: string | undefined;
     try {
@@ -194,7 +209,17 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const history = new HistoryView(() => config().get<number>("logLimit") ?? 40);
 
-  const load: Loader = async ({ vcs, root, side, remote, keywords }) => {
+  const load: Loader = async ({ vcs, root, side, remote, keywords, props }) => {
+    if (vcs === "svn" && props) {
+      // A property diff's side: the file's properties as text (none for a missing file).
+      if (side.kind === "base") throw new Error("BASE properties aren't served");
+      let list: Props = new Map();
+      if (side.kind === "rev") {
+        if (!remote) throw new Error("bad svn side");
+        list = await dav.props(await dav.options(remote), Number(side.rev), side.path);
+      }
+      return new TextEncoder().encode(renderProps(list));
+    }
     if (vcs === "svn") {
       if (side.kind === "base") {
         const repo = await svnRepo(root);
@@ -299,6 +324,7 @@ export function activate(context: vscode.ExtensionContext): void {
     held = spec;
     heldUncommitted = spec?.filters.lines ? uncommitted : undefined;
     void vscode.commands.executeCommand("setContext", "stitch.held", spec !== undefined);
+    void vscode.commands.executeCommand("setContext", "stitch.historical", !!spec?.at);
     void vscode.commands.executeCommand("setContext", "stitch.filtered", spec !== undefined && hasFilters(spec.filters));
   };
 
@@ -315,7 +341,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /** The words in the view title: the file, folder or working copy, "Filtered · " first while filters are on. */
   const describe = (spec: HistorySpec, ref = "HEAD") => {
-    const name = scopeName(spec.scope) + (ref === "HEAD" ? "" : ` @ ${ref}`);
+    const start = spec.at ? revisionText(spec.at.rev, spec.scope.vcs) : ref;
+    const name = scopeName(spec.scope) + (start === "HEAD" ? "" : ` @ ${start}`);
     return hasFilters(spec.filters) ? `Filtered · ${name}` : name;
   };
 
@@ -324,9 +351,15 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!held || !sameSpec(held, spec)) return undefined;
     const f = spec.filters;
     if (hasFilters(f)) {
-      return { filters: filterSummary(f), endText: endText(f, spec.scope.vcs), uncommitted: f.lines?.uncommitted ? heldUncommitted : undefined };
+      return {
+        filters: filterSummary(f, spec.scope.vcs),
+        endText: endText(f, spec.scope.vcs),
+        oneRevision: !!f.revision,
+        uncommitted: f.lines?.uncommitted ? heldUncommitted : undefined,
+      };
     }
     const s = spec.scope;
+    if (spec.at) return { scopeLabel: `${spec.at.path} @ ${revisionText(spec.at.rev, s.vcs)}`, scopeIcon: "history" };
     const word = s.kind === "workingCopy" ? "Working copy" : s.kind === "folder" ? "Folder" : "File";
     return { scopeLabel: `${word}: ${scopeName(s)}`, scopeIcon: s.kind === "workingCopy" ? "repo" : s.kind === "folder" ? "folder" : "file" };
   };
@@ -336,6 +369,9 @@ export function activate(context: vscode.ExtensionContext): void {
     kind: spec.scope.kind === "file" ? "file" : spec.scope.kind === "folder" ? "dir" : "all",
     ...(spec.filters.author ? { author: spec.filters.author.text } : {}),
     ...(spec.filters.message ? { message: spec.filters.message } : {}),
+    ...(spec.filters.text ? { text: spec.filters.text } : {}),
+    ...(spec.filters.dates ? { dates: spec.filters.dates } : {}),
+    ...(spec.filters.revision ? { revision: spec.filters.revision } : {}),
     ...(spec.filters.lines?.range ? { lines: spec.filters.lines.range } : {}),
   });
 
@@ -344,11 +380,12 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const showGit = async (spec: HistorySpec, stale: () => boolean) => {
     const s = spec.scope;
-    const { repo, prefix } = await openRepo(s.kind === "file" ? path.dirname(s.path) : s.path);
+    // The chosen branch may contain directories absent from the checkout.
+    const { repo, prefix } = await openRepo(s.kind === "file" ? s.root : s.path);
     if (stale()) return;
-    const relPath =
-      s.kind === "file" ? GitRepo.relPath(prefix, path.basename(s.path)) : s.kind === "workingCopy" ? "" : prefix.replace(/\/+$/, "");
-    const ref = refByRoot.get(repo.root) ?? "HEAD";
+    const relPath = spec.at?.path ??
+      (s.kind === "file" ? scopePath(s) : s.kind === "workingCopy" ? "" : prefix.replace(/\/+$/, ""));
+    const ref = spec.at?.rev ?? refByRoot.get(repo.root) ?? "HEAD";
     const cur = history.current;
     if (cur && sameSpec(cur.spec, spec) && cur.source instanceof GitSource && cur.source.ref === ref && !nothingCommitted(spec)) return;
     const file = vscode.Uri.file(s.path);
@@ -365,6 +402,15 @@ export function activate(context: vscode.ExtensionContext): void {
   const showSvn = async (spec: HistorySpec, stale: () => boolean) => {
     const s = spec.scope;
     const where = vscode.Uri.file(s.path);
+    if (spec.at) {
+      // No working-copy lookup: this path can be on another branch or deleted since.
+      if (!spec.at.remote) throw new Error("Missing SVN repository URL.");
+      const info = await dav.options(spec.at.remote);
+      if (stale()) return;
+      const source = svnSource(spec, info, s.root, spec.at.path, Number(spec.at.rev));
+      history.setTarget({ file: where, source, description: describe(spec), held: heldRows(spec), spec });
+      return;
+    }
     const what = s.kind === "file" ? "file" : "folder";
     let repo: SvnRepo;
     let node;
@@ -468,14 +514,18 @@ export function activate(context: vscode.ExtensionContext): void {
   /** Held: offers "Show history of <file> instead" while the editor's file is outside what the view shows. */
   const updateOutside = () => {
     const file = lastFollowed;
-    history.setOutside(held && file && !scopeContains(held.scope, file.fsPath) ? file : undefined);
+    history.setOutside(held && file && (held.at || !scopeContains(held.scope, file.fsPath)) ? file : undefined);
   };
 
   /**
    * The editor switched to `file`. Open Changes and the modified flag always follow
    * it; the history view only while it isn't held.
    */
-  const follow = async (file: vscode.Uri) => {
+  /**
+   * Shows the editor's file. `record` (a switch of editors): the view it replaces becomes a
+   * Back step. Reloads, Clear and Back/Forward themselves don't record.
+   */
+  const follow = async (file: vscode.Uri, record = false) => {
     if (file.scheme !== "file") return;
     const seq = ++followSeq;
     const editorStale = () => seq !== followSeq;
@@ -500,6 +550,13 @@ export function activate(context: vscode.ExtensionContext): void {
     if (svnCurrent) void updateSvnModified();
     else setSvnModified(false);
 
+    // Before a line filter is released below: Back returns to it.
+    const from = currentLocation();
+    const step = (spec?: HistorySpec) => {
+      if (!record || stale()) return;
+      navigation.visit(from, location(spec));
+      updateNavigation();
+    };
     if (held) {
       if (!releasedBy(held, file.fsPath)) {
         updateOutside();
@@ -514,6 +571,7 @@ export function activate(context: vscode.ExtensionContext): void {
     stale = () => editorStale() || viewStale();
     if (!marker) {
       setKind(undefined);
+      step();
       history.showMessage("This file isn't under version control.", file);
       return;
     }
@@ -523,27 +581,57 @@ export function activate(context: vscode.ExtensionContext): void {
         if (svnLookup.error !== undefined) throw svnLookup.error;
         const repo = svnLookup.repo!;
         if (followMode() === "file" && !svnLookup.node) {
+          step();
           history.showMessage("svn doesn't track this file (unversioned or ignored).", file);
           return;
         }
-        await show(normalSpec(file.fsPath, "svn", repo.root, followMode()), stale);
+        const spec = normalSpec(file.fsPath, "svn", repo.root, followMode());
+        step(spec);
+        await show(spec, stale);
         return;
       }
       const { repo } = await openRepo(path.dirname(file.fsPath));
       if (stale()) return;
-      await show(normalSpec(file.fsPath, "git", repo.root, followMode()), stale);
+      const spec = normalSpec(file.fsPath, "git", repo.root, followMode());
+      step(spec);
+      await show(spec, stale);
     } catch (e) {
-      if (!stale()) history.showMessage(describeError(e), file);
+      if (stale()) return;
+      step();
+      history.showMessage(describeError(e), file);
     }
   };
 
+  const navigation = new HistoryNavigation<vscode.Command>();
+  const updateNavigation = () => {
+    void vscode.commands.executeCommand("setContext", "stitch.canBack", navigation.canBack);
+    void vscode.commands.executeCommand("setContext", "stitch.canForward", navigation.canForward);
+  };
+  const location = (spec?: HistorySpec, uncommitted?: vscode.Command): Location<vscode.Command> => ({
+    spec,
+    uncommitted,
+    ref: spec?.scope.vcs === "git" && !spec.at ? refByRoot.get(spec.scope.root) ?? "HEAD" : undefined,
+  });
   /**
-   * Shows a spec, held, or back to following when it is exactly the normal view
-   * (Clear passes undefined). A plain history of the editor's own file is never held.
+   * What the view shows now, as a place to come back to. A view that didn't load (an error
+   * or other message instead of history, or still loading) isn't one: Back and Forward skip it.
    */
-  const apply = async (spec: HistorySpec | undefined, uncommitted?: vscode.Command) => {
+  const currentLocation = () => {
+    const t = history.current;
+    const loaded = t?.spec && !history.failed && (!held || sameSpec(t.spec, held));
+    return location(loaded ? t.spec : undefined, loaded ? heldUncommitted : undefined);
+  };
+
+  /** A plain history of the editor's own file is never held. Clear resumes following it. */
+  const apply = async (spec: HistorySpec | undefined, uncommitted?: vscode.Command, record = true) => {
+    const stale = nextViewStale();
     const file = lastFollowed ?? activeFile();
-    const normal = file ? await normalFor(file).catch(() => undefined) : undefined;
+    const normal = file && !spec?.at && !hasFilters(spec?.filters ?? {}) ? await normalFor(file).catch(() => undefined) : undefined;
+    if (stale()) return;
+    if (record) {
+      navigation.visit(currentLocation(), location(spec ?? normal, uncommitted));
+      updateNavigation();
+    }
     if (!spec || (normal && sameSpec(spec, normal))) {
       setHeld(undefined);
       history.setOutside(undefined);
@@ -557,9 +645,16 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     setHeld(spec, uncommitted);
     void vscode.commands.executeCommand("stitch.history.focus");
-    const stale = nextViewStale();
     history.showMessage("Loading…", vscode.Uri.file(spec.scope.path));
     await show(spec, stale);
+  };
+
+  const navigate = async (direction: "back" | "forward") => {
+    const next = navigation.move(direction, currentLocation());
+    if (!next) return;
+    updateNavigation();
+    if (next.spec && next.ref) refByRoot.set(next.spec.scope.root, next.ref);
+    await apply(next.spec, next.uncommitted, false);
   };
 
   const activeFile = () => {
@@ -567,10 +662,10 @@ export function activate(context: vscode.ExtensionContext): void {
     return uri?.scheme === "file" ? uri : undefined;
   };
 
-  const followActive = () => {
+  const followActive = (record = false) => {
     const file = activeFile();
     // Keep the current history while a diff, output panel or similar has focus.
-    if (file) void follow(file);
+    if (file) void follow(file, record);
   };
 
   /**
@@ -579,7 +674,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * in the Settings UI there's none at all.
    */
   const followLast = () => {
-    if (held) void apply(held, heldUncommitted);
+    if (held) void apply(held, heldUncommitted, false);
     else if (lastFollowed) void follow(lastFollowed);
     else followActive();
   };
@@ -588,7 +683,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const reloadFollowed = () => {
     if (held) {
       history.showMessage("Reloading…", vscode.Uri.file(held.scope.path));
-      void apply(held, heldUncommitted);
+      void apply(held, heldUncommitted, false);
       return;
     }
     if (!lastFollowed) return followActive(); // nothing shown yet: keep the view's current text
@@ -609,7 +704,7 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   const refreshIfMoved = async () => {
     const t = history.current;
-    if (!t || !(t.source instanceof GitSource)) return;
+    if (!t || t.spec?.at || !(t.source instanceof GitSource)) return;
     void updateFetchNote(t); // time passes, and something else may have fetched
     if ((await t.source.moved().catch(() => false)) && history.current === t) history.reload();
   };
@@ -621,16 +716,30 @@ export function activate(context: vscode.ExtensionContext): void {
    * when comparing with (or standing in for) the working file; between revisions
    * they'd mark every $Rev$ line as changed.
    */
-  const uriFor = (t: Target, side: Side, keywords = false) =>
+  const uriFor = (t: Target, side: Side, keywords = false, props = false) =>
     t.source instanceof SvnSource
       ? sideUri(
           "svn",
           t.source.root,
           side,
-          { remote: t.source.info.rootUrl, keywords },
-          svnDisplayPath(t.source.root, t.file.fsPath, t.source.reposPath, side.path)
+          { remote: t.source.info.rootUrl, keywords, props },
+          // "a.ts (properties)": its own tab, and no language mode taken from the file's extension.
+          svnDisplayPath(t.source.root, t.file.fsPath, t.source.reposPath, side.path) + (props ? PROPS_SUFFIX : "")
         )
       : sideUri("git", t.source.root, side);
+
+  /** A diff of a file's properties (svn) between two sides of a commit. */
+  const diffProps = async (t: Target, c: Commit, left: Side, right: Side) => {
+    const leftName = left.kind === "rev" ? `r${left.rev}` : "(none)";
+    const rightName = right.kind === "rev" ? c.shortRev : "(deleted)";
+    await vscode.commands.executeCommand(
+      "vscode.diff",
+      uriFor(t, left, false, true),
+      uriFor(t, right, false, true),
+      `${path.posix.basename(right.path)} properties (${leftName} ↔ ${rightName})`,
+      { preview: true }
+    );
+  };
 
   const revName = (t: Target, rev: string) => (t.source.vcs === "svn" ? `r${rev}` : rev.slice(0, 7));
 
@@ -738,11 +847,67 @@ export function activate(context: vscode.ExtensionContext): void {
 
   type MenuItem = vscode.QuickPickItem & { run?: () => unknown; scope?: Scope };
 
-  /** The filter menu: Clear, the scopes around the editor's file, the workspace's other working copies, author and message. */
+  /**
+   * The filter menu with no file to start from (no editor, or one outside version control):
+   * the workspace folders under git or SVN, then the other working copies found in the workspace.
+   */
+  const rootMenu = async () => {
+    const folders = (vscode.workspace.workspaceFolders ?? []).filter((f) => f.uri.scheme === "file");
+    const roots: Scope[] = [];
+    for (const f of folders) {
+      const marker = await resolver.forDir(f.uri.fsPath).catch(() => undefined);
+      if (marker) roots.push(folderScope(marker.kind, await rootOf(marker).catch(() => marker.dir), f.uri.fsPath));
+    }
+    const item = (s: Scope, detail?: string): MenuItem => ({
+      label: `$(${s.kind === "workingCopy" ? "repo" : "folder"}) ${path.basename(s.path) || s.path}`,
+      description: detail ?? `${s.vcs} · ${s.path}`,
+      scope: s,
+      run: () => apply({ scope: s, filters: {} }),
+    });
+    const sep = (label: string): MenuItem => ({ label, kind: vscode.QuickPickItemKind.Separator });
+    const head: MenuItem[] = roots.length ? [sep("Workspace folders"), ...roots.map((s) => item(s))] : [];
+
+    const qp = vscode.window.createQuickPick<MenuItem>();
+    qp.title = "Stitch History: scope";
+    qp.placeholder = "Show the history of…";
+    qp.matchOnDescription = true;
+    qp.items = head;
+    qp.busy = true;
+    let done = false;
+    void scanWorkspace()
+      .then((repos) => {
+        if (done) return;
+        const others = repos.filter((r) => !roots.some((s) => s.kind === "workingCopy" && samePath(s.root, r.root)));
+        qp.items = [...head, ...(others.length ? [sep("Working copies in the workspace"), ...others.map((r) => item(wcScope(r.vcs, r.root)))] : [])];
+        if (qp.items.length === 0) {
+          done = true;
+          qp.hide();
+          void vscode.window.showInformationMessage("There's no git or SVN working copy in this workspace.");
+        }
+      })
+      .catch((e) => log.warn(`scanning the workspace for repositories: ${describeError(e)}`))
+      .finally(() => {
+        if (!done) qp.busy = false;
+      });
+    qp.onDidAccept(() => {
+      const picked = qp.activeItems[0];
+      if (!picked?.run) return;
+      done = true;
+      qp.hide();
+      void picked.run();
+    });
+    qp.onDidHide(() => {
+      done = true;
+      qp.dispose();
+    });
+    qp.show();
+  };
+
+  /** The filter menu: Clear, the scopes around the editor's file, other working copies and filters. */
   const filterMenu = async () => {
     const cur = history.current?.spec ?? held ?? (lastFollowed ? await normalFor(lastFollowed).catch(() => undefined) : undefined);
     if (!cur) {
-      void vscode.window.showInformationMessage("Open a file under git or SVN first.");
+      await rootMenu();
       return;
     }
     const filters = cur.filters;
@@ -753,7 +918,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!scopes.some((s) => key(s) === key(cur.scope))) scopes.unshift(cur.scope);
     const curIndex = scopes.findIndex((s) => key(s) === key(cur.scope));
 
-    /** Author and message stay; lines only for the same file. */
+    /** Author, message and dates stay. Content searches apply only to the same file. */
     // "Only This Author" matches exactly what that VCS records (git: the email; svn: the name),
     // so in a working copy of the other kind it becomes a match on the name.
     const authorFor = (scope: Scope): Filters["author"] =>
@@ -763,18 +928,22 @@ export function activate(context: vscode.ExtensionContext): void {
     const keep = (scope: Scope): Filters => ({
       ...(filters.author ? { author: authorFor(scope) } : {}),
       ...(filters.message ? { message: filters.message } : {}),
+      ...(filters.dates ? { dates: filters.dates } : {}),
+      ...(filters.revision && scope.vcs === cur.scope.vcs && samePath(scope.root, cur.scope.root) ? { revision: filters.revision } : {}),
       ...(filters.lines && scope.kind === "file" && scope.path === cur.scope.path ? { lines: filters.lines } : {}),
+      ...(filters.text && key(scope) === key(cur.scope) ? { text: filters.text } : {}),
     });
     const icons = { file: "file", folder: "folder", workingCopy: "repo" } as const;
     const scopeItem = (s: Scope, i: number): MenuItem => ({
       label: `$(${i === curIndex ? "check" : icons[s.kind]}) ${s.kind === "workingCopy" ? `Working copy (${scopeName(s)})` : scopeName(s)}`,
       description: s.kind === "file" ? "file" : s.kind === "folder" ? "folder" : s.vcs,
       scope: s,
-      run: () => apply({ scope: s, filters: keep(s) }, heldUncommitted),
+      run: () => apply({ scope: s, filters: keep(s), at: i === curIndex ? cur.at : undefined }, heldUncommitted),
     });
     const sep = (label: string): MenuItem => ({ label, kind: vscode.QuickPickItemKind.Separator });
-    const input = async (title: string, value: string | undefined, prompt: string) =>
-      vscode.window.showInputBox({ title, value, prompt, placeHolder: "Empty removes this filter" });
+    const input = async (title: string, value: string | undefined, prompt: string, validateInput?: (v: string) => string | undefined) =>
+      vscode.window.showInputBox({ title, value, prompt, placeHolder: "Empty removes this filter", validateInput });
+    const svn = cur.scope.vcs === "svn";
     const head: MenuItem[] = [];
     if (held) head.push({ label: "$(clear-all) Clear filters", description: "follow the editor again", run: () => apply(undefined) });
     head.push(sep("Scope"), ...scopes.map(scopeItem));
@@ -787,7 +956,7 @@ export function activate(context: vscode.ExtensionContext): void {
           const text = await input("Filter by author", filters.author?.label ?? filters.author?.text, "Part of the author's name (or, on git, email). Any case.");
           if (text === undefined) return;
           const { author: _drop, ...rest } = filters;
-          void apply({ scope: cur.scope, filters: text.trim() ? { ...rest, author: { text: text.trim() } } : rest }, heldUncommitted);
+          void apply({ ...cur, filters: text.trim() ? { ...rest, author: { text: text.trim() } } : rest }, heldUncommitted);
         },
       },
       {
@@ -797,10 +966,65 @@ export function activate(context: vscode.ExtensionContext): void {
           const text = await input("Filter by message", filters.message, "Part of the commit message. Any case.");
           if (text === undefined) return;
           const { message: _drop, ...rest } = filters;
-          void apply({ scope: cur.scope, filters: text.trim() ? { ...rest, message: text.trim() } : rest }, heldUncommitted);
+          void apply({ ...cur, filters: text.trim() ? { ...rest, message: text.trim() } : rest }, heldUncommitted);
+        },
+      },
+      {
+        label: "$(calendar) Date range…",
+        description: filters.dates && dateRangeText(filters.dates),
+        run: async () => {
+          const value = await input(
+            "Filter by date",
+            filters.dates && dateRangeText(filters.dates),
+            "YYYY-MM-DD or YYYY-MM-DD..YYYY-MM-DD. Both days included, local time. Either end can be blank.",
+            (v) => !v.trim() || parseDateRange(v) ? undefined : "Enter a valid day or range, earliest day first. Example: 2026-01-01..2026-03-31"
+          );
+          if (value === undefined) return;
+          const dates = parseDateRange(value);
+          if (value.trim() && !dates) return;
+          void apply({ ...cur, filters: { ...filters, dates } }, heldUncommitted);
+        },
+      },
+      {
+        label: svn ? "$(git-commit) Revision…" : "$(git-commit) Commit…",
+        description: filters.revision ? revisionText(filters.revision, cur.scope.vcs) : undefined,
+        run: async () => {
+          const text = await input(
+            svn ? "Filter by revision" : "Filter by commit",
+            filters.revision && (svn ? `r${filters.revision}` : filters.revision),
+            svn ? "A revision number, like 1234 or r1234." : "A commit hash, or its first 4 or more digits.",
+            (v) =>
+              !v.trim() || parseRevision(v, cur.scope.vcs)
+                ? undefined
+                : svn
+                  ? "A revision number, like 1234 or r1234"
+                  : "A commit hash: 4 to 40 hex digits"
+          );
+          if (text === undefined) return;
+          const revision = parseRevision(text, cur.scope.vcs);
+          if (text.trim() && !revision) return;
+          const { revision: _drop, ...rest } = filters;
+          void apply({ ...cur, filters: revision ? { ...rest, revision } : rest }, heldUncommitted);
         },
       },
     ];
+    if (cur.scope.kind === "file") {
+      tail.push({
+        label: "$(search) Text added or removed…",
+        description: filters.text ?? (filters.lines ? "Replaces the line filter" : undefined),
+        run: async () => {
+          const text = await input(
+            "Filter by text added or removed",
+            filters.text,
+            "Find changes in the number of occurrences anywhere in this file. Case and spaces matter.",
+            (v) => /[\r\n\0]/.test(v) ? "Enter a single line of text." : undefined
+          );
+          if (text === undefined || (!text && !filters.text)) return;
+          const { lines: _lines, text: _text, ...rest } = filters;
+          void apply({ ...cur, filters: text ? { ...rest, text } : rest });
+        },
+      });
+    }
 
     const qp = vscode.window.createQuickPick<MenuItem>();
     qp.title = "Stitch History: scope and filters";
@@ -828,7 +1052,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 label: `$(repo) ${path.basename(r.root)}`,
                 description: `${r.vcs} · ${r.root}`,
                 scope: wcScope(r.vcs, r.root),
-                // Author and message filters are kept; a line filter is about another file.
+                // Author, message and dates stay across working copies.
                 run: () => apply({ scope: wcScope(r.vcs, r.root), filters: keep(wcScope(r.vcs, r.root)) }),
               })
             ),
@@ -855,6 +1079,18 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /** A commit's files as one multi-diff editor: the files under the view's folder, or (`all`) the whole commit. */
+  /** Why a commit has no files to show: none (in this folder), and which folders' properties changed instead. */
+  const noFilesMessage = (t: Target, c: Commit, scoped: boolean) => {
+    const dirs = scoped ? scopedPropDirs(c) : c.propDirs ?? [];
+    const where = scoped ? " in this folder" : "";
+    if (dirs.length === 0) return `${revName(t, c.rev)} changed no files${where}.`;
+    const names = dirs.map((d) => (d === "" ? "/" : d)).join(", ");
+    return (
+      `${revName(t, c.rev)} changed no files${where}, only the properties of ${dirs.length === 1 ? "the folder" : "the folders"} ${names}` +
+      " (svn:mergeinfo, svn:ignore, …). Stitch can only show the properties of files, not of folders."
+    );
+  };
+
   const openCommit = async (c: Commit, all = false) => {
     const t = history.current;
     if (!t) return;
@@ -866,18 +1102,108 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
     }
-    const files: ChangedFile[] = all || !t.source.scoped ? c.files ?? [] : scopedFiles(c).inside;
+    const scoped = !all && !!t.source.scoped;
+    const files: ChangedFile[] = scoped ? scopedFiles(c).inside : c.files ?? [];
     if (files.length === 0) {
-      void vscode.window.showInformationMessage(`${revName(t, c.rev)} changed no files${all ? "" : " in this folder"} (properties only).`);
+      void vscode.window.showInformationMessage(noFilesMessage(t, c, scoped));
       return;
     }
-    const resources = files.map((f) => {
+    // Each file's text diff, and (svn) its property diff when the commit changed its
+    // properties; only that one when its text stayed the same.
+    const resources = files.flatMap((f) => {
       const { left, right } = fileDiff(c, f);
-      const label = right.kind === "rev" ? uriFor(t, right) : uriFor(t, left);
-      return [label.with({ scheme: "file", query: "" }), uriFor(t, left), uriFor(t, right)];
+      const label = (right.kind === "rev" ? uriFor(t, right) : uriFor(t, left)).with({ scheme: "file", query: "" });
+      const entries: vscode.Uri[][] = [];
+      if (f.props !== "only") entries.push([label, uriFor(t, left), uriFor(t, right)]);
+      if (f.props) entries.push([label.with({ path: label.path + PROPS_SUFFIX }), uriFor(t, left, false, true), uriFor(t, right, false, true)]);
+      return entries;
     });
     const more = c.filesTotal && all ? ` (first ${files.length} of ${c.filesTotal} files)` : "";
     await vscode.commands.executeCommand("vscode.changes", `${c.shortRev}: ${c.subject}${more}`, resources);
+  };
+
+  /** The working-copy separator: everything incoming in one diff (one file) or one multi-diff editor (a folder or working copy). */
+  const compareIncoming = async () => {
+    const t = history.current;
+    if (!t?.source.compareIncoming) return;
+    let cmp;
+    try {
+      cmp = await vscode.window.withProgress(
+        { location: { viewId: "stitch.history" }, title: "Finding incoming changes…" },
+        () => t.source.compareIncoming!()
+      );
+    } catch (e) {
+      if (!isCancelled(e)) void vscode.window.showWarningMessage(describeError(e));
+      return;
+    }
+    if (history.current !== t) return;
+    const what = t.source.scoped ? "this folder" : path.basename(t.file.fsPath);
+    if (!cmp) {
+      void vscode.window.showInformationMessage(`There is no upstream to compare ${what} with.`);
+      return;
+    }
+    const range = `${cmp.baseName} ↔ ${cmp.tipName}`;
+    if (cmp.changes.length === 0) {
+      void vscode.window.showInformationMessage(`No incoming changes to ${what} (${range}).`);
+      return;
+    }
+    if (cmp.partial) void vscode.window.showWarningMessage(cmp.partial);
+    if (!t.source.scoped && cmp.changes.length === 1) {
+      const { left, right } = cmp.changes[0];
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        uriFor(t, left),
+        uriFor(t, right),
+        `${path.posix.basename(right.path)} (incoming: ${range})`,
+        { preview: true }
+      );
+      return;
+    }
+    const resources = cmp.changes.map(({ left, right }) => {
+      const label = right.kind === "rev" ? uriFor(t, right) : uriFor(t, left);
+      return [label.with({ scheme: "file", query: "" }), uriFor(t, left), uriFor(t, right)];
+    });
+    await vscode.commands.executeCommand("vscode.changes", `Incoming changes (${range})`, resources);
+  };
+
+  /** Copy Diff on a folder or repository history's commit: the whole commit, every file it changed. */
+  const copyCommitDiff = async (t: Target, c: Commit, read: (side: Side, props?: boolean) => Promise<SideText>) => {
+    try {
+      const text = await vscode.window.withProgress(
+        { location: { viewId: "stitch.history" }, title: "Copying diff…" },
+        async () => {
+          if (!c.files && t.source.files) await t.source.files([c]);
+          const files = [...(c.files ?? [])].sort((a, b) => a.path.localeCompare(b.path));
+          // A few files at a time: each is two reads, over HTTP for svn.
+          const out: { left: SideText; right: SideText }[] = new Array(files.length);
+          let next = 0;
+          const worker = async () => {
+            while (next < files.length) {
+              const i = next++;
+              const { left, right } = fileDiff(c, files[i]);
+              const props = !!files[i].props;
+              const [l, r] = await Promise.all([read(left, props), read(right, props)]);
+              out[i] = { left: l, right: r };
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(6, files.length) }, worker));
+          const omitted = Math.max(0, (c.filesTotal ?? files.length) - files.length);
+          const folderProps = c.propDirs;
+          return { text: formatCommitDiff({ vcs: t.source.vcs, commit: c, files: out, omitted, folderProps }), count: files.length };
+        }
+      );
+      if (text.count === 0) {
+        void vscode.window.showInformationMessage(noFilesMessage(t, c, false));
+        return;
+      }
+      await vscode.env.clipboard.writeText(text.text);
+      vscode.window.setStatusBarMessage(
+        `Stitch: copied the diff of ${revName(t, c.rev)} (${text.count} file${text.count === 1 ? "" : "s"})`,
+        4000
+      );
+    } catch (e) {
+      void vscode.window.showWarningMessage(`Couldn't copy the diff: ${describeError(e)}`);
+    }
   };
 
   /**
@@ -933,11 +1259,46 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("stitch.showSvnHistory", (arg?: unknown) => showHistory(arg, true)),
 
 
+    vscode.commands.registerCommand("stitch.back", () => navigate("back")),
+    vscode.commands.registerCommand("stitch.forward", () => navigate("forward")),
+    vscode.commands.registerCommand("stitch.showFileHistory", async (node?: Node) => {
+      const t = history.current;
+      if (node?.type !== "file" || !t?.spec) return;
+      const { source, spec: { scope } } = t;
+      const { commit, file } = node;
+      const remote = source instanceof SvnSource ? source.info.rootUrl : undefined;
+      let current: { path: string; rev?: string } | undefined;
+      try {
+        if (file.status !== "D" && source instanceof GitSource) {
+          current = await source.repo.currentFile(refByRoot.get(scope.root) ?? "HEAD", file.path);
+        } else if (file.status !== "D" && source instanceof SvnSource) {
+          const repo = await svnRepo(scope.root);
+          const base = (await repo.dirNode(scope.root))?.reposPath;
+          // The checkout might start at trunk/ or a subfolder of it.
+          const prefix = base ? base + "/" : "";
+          const moved = newerSvnPath(file.path, commit.rev, history.loadedCommits);
+          for (const p of new Set([moved, file.path])) {
+            if (base === undefined || !p.startsWith(prefix)) continue;
+            const rel = p.slice(prefix.length);
+            if (rel.split(/[\\/]/).includes("..")) continue;
+            const local = await repo.wc.node(rel);
+            if (local?.reposPath === p && local.revision !== undefined && local.schedule !== "added") {
+              current = { path: rel };
+              break;
+            }
+          }
+        }
+      } catch (e) {
+        log.warn(`Resolving current path for ${file.path}: ${describeError(e)}`);
+      }
+      const spec = changedFileSpec(scope, commit, file, remote, current);
+      if (spec && history.current === t) await apply(spec);
+    }),
     vscode.commands.registerCommand("stitch.filter", filterMenu),
     vscode.commands.registerCommand("stitch.filterActive", filterMenu),
     vscode.commands.registerCommand("stitch.clear", () => apply(undefined)),
 
-    // A commit row's author, across the working copy (the message filter stays).
+    // A commit row's author, across the working copy (message and dates stay).
     vscode.commands.registerCommand("stitch.onlyAuthor", (node?: Node) => {
       const n = commitArg(node);
       const spec = history.current?.spec;
@@ -945,13 +1306,15 @@ export function activate(context: vscode.ExtensionContext): void {
       const c = n.commit;
       // git matches "Name <email>": the bracketed email picks out one person exactly.
       const author = spec.scope.vcs === "git" && c.email ? { text: `<${c.email}>`, exact: true, label: c.author } : { text: c.author, exact: true };
-      const filters: Filters = { author, ...(spec.filters.message ? { message: spec.filters.message } : {}) };
+      const filters: Filters = { author, message: spec.filters.message, dates: spec.filters.dates };
       void apply({ scope: wcScope(spec.scope.vcs, spec.scope.root), filters });
     }),
 
     vscode.commands.registerCommand("stitch.openCommit", (c?: Commit, all?: boolean) => {
       if (c && typeof c === "object" && "rev" in c) void openCommit(c, all === true);
     }),
+
+    vscode.commands.registerCommand("stitch.compareIncoming", () => compareIncoming()),
 
     vscode.commands.registerCommand("stitch.searchFurther", (node: Node) => {
       if (node?.type === "more") void history.loadMore(node);
@@ -965,7 +1328,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.registerFileSystemProvider(SCHEME, fsProvider, { isReadonly: true, isCaseSensitive: true }),
 
     vscode.window.onDidChangeActiveTextEditor(() => {
-      followActive();
+      followActive(true); // another file's history is a Back step
       // `svn update` in the integrated terminal leaves the window focused: check BASE on file switches too.
       if (svnByRoot.size) void checkSvnMetadata();
       // Autofetch can move origin/… while the window stays focused: re-check on file switches too.
@@ -1017,7 +1380,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // The one command that writes: `git fetch <upstream remote>` (see gitFetch in src/git/exec.ts).
     vscode.commands.registerCommand("stitch.fetch", async () => {
       const t = history.current;
-      if (!t || !(t.source instanceof GitSource) || fetching) return;
+      if (!t || t.spec?.at || !(t.source instanceof GitSource) || fetching) return;
       const src = t.source;
       if (!vscode.workspace.isTrusted) {
         void vscode.window.showInformationMessage("Stitch fetches only in a trusted workspace.");
@@ -1138,6 +1501,8 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!n || !t) return;
       const c = n.commit;
       const { left, right } = previousDiff(c);
+      // Only the properties changed: the texts would be the same, so show what did change.
+      if (c.props === "only") return diffProps(t, c, left, right);
       const leftName = left.kind === "rev" ? (t.source.vcs === "svn" ? `r${left.rev}` : `${c.shortRev}^`) : "(none)";
       const rightName = right.kind === "rev" ? c.shortRev : "(deleted)";
       await vscode.commands.executeCommand(
@@ -1154,6 +1519,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (node?.type !== "file" || !t) return;
       const { commit: c, file: f } = node;
       const { left, right } = fileDiff(c, f);
+      if (f.props === "only") return diffProps(t, c, left, right);
       const leftName = left.kind === "rev" ? (t.source.vcs === "svn" ? `r${left.rev}` : `${c.shortRev}^`) : "(none)";
       const rightName = right.kind === "rev" ? c.shortRev : "(deleted)";
       await vscode.commands.executeCommand(
@@ -1165,10 +1531,17 @@ export function activate(context: vscode.ExtensionContext): void {
       );
     }),
 
+    vscode.commands.registerCommand("stitch.diffProperties", async (node?: Node) => {
+      const t = history.current;
+      if (!t || (node?.type !== "commit" && node?.type !== "file")) return;
+      const { left, right } = node.type === "file" ? fileDiff(node.commit, node.file) : previousDiff(node.commit);
+      await diffProps(t, node.commit, left, right);
+    }),
+
     vscode.commands.registerCommand("stitch.diffWithWorking", async (node?: Node) => {
       const n = commitArg(node);
       const t = history.current;
-      if (!n || !t) return;
+      if (!n || !t || t.spec?.at) return;
       const c = n.commit;
       const side: Side = c.status?.startsWith("D") ? { kind: "empty", path: c.path } : { kind: "rev", rev: c.rev, path: c.path };
       await vscode.commands.executeCommand(
@@ -1193,26 +1566,40 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.commands.executeCommand("vscode.open", uriFor(t, side, true), { preview: true });
     }),
 
-    vscode.commands.registerCommand("stitch.copyRevision", async (node?: Node) => {
-      const n = commitArg(node);
-      if (n) await vscode.env.clipboard.writeText(n.commit.rev);
-    }),
+    // Same action, two labels: "Copy Revision Number" for SVN, "Copy Commit Hash" for git.
+    ...["stitch.copyRevision", "stitch.copyCommitHash"].map((id) =>
+      vscode.commands.registerCommand(id, async (node?: Node) => {
+        const n = commitArg(node);
+        if (n) await vscode.env.clipboard.writeText(n.commit.rev);
+      }),
+    ),
 
-    // Message, author, date and a unified diff of this one file (not the commit's other files).
+    // Message, author, date and a unified diff: of this one file (not the commit's other files),
+    // or on a folder or repository history's commit row, of every file the commit changed.
     vscode.commands.registerCommand("stitch.copyDiff", async (node?: Node) => {
       const t = history.current;
       if (!t || (node?.type !== "commit" && node?.type !== "file")) return;
       const c = node.commit;
-      const { left, right } = node.type === "file" ? fileDiff(c, node.file) : previousDiff(c);
       // Through the stitch: file system, so content already shown in a diff comes from its cache.
-      const read = async (side: Side): Promise<SideText> =>
-        side.kind === "empty"
-          ? { side, text: "" }
-          : { side, text: decodeText(await vscode.workspace.fs.readFile(uriFor(t, side))) };
+      // svn properties, when the commit changed them, for the "Property changes on:" section.
+      const read = async (side: Side, props = false): Promise<SideText> => {
+        const text = side.kind === "empty" ? "" : decodeText(await vscode.workspace.fs.readFile(uriFor(t, side)));
+        if (!props || !(t.source instanceof SvnSource)) return { side, text };
+        return { side, text, props: side.kind === "rev" ? await t.source.props(side.rev, side.path) : new Map() };
+      };
+      if (node.type === "commit" && t.source.scoped) {
+        await copyCommitDiff(t, c, read);
+        return;
+      }
+      const { left, right } = node.type === "file" ? fileDiff(c, node.file) : previousDiff(c);
+      const props = !!(node.type === "file" ? node.file.props : c.props);
       try {
         const text = await vscode.window.withProgress(
           { location: { viewId: "stitch.history" }, title: "Copying diff…" },
-          async () => formatDiff({ vcs: t.source.vcs, commit: c, left: await read(left), right: await read(right) })
+          async () => {
+            const [l, r] = await Promise.all([read(left, props), read(right, props)]);
+            return formatDiff({ vcs: t.source.vcs, commit: c, left: l, right: r });
+          }
         );
         await vscode.env.clipboard.writeText(text);
         vscode.window.setStatusBarMessage(`Stitch: copied the diff of ${path.posix.basename(right.path)} at ${revName(t, c.rev)}`, 4000);
@@ -1223,7 +1610,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
     vscode.commands.registerCommand("stitch.pickRef", async () => {
       const t = history.current;
-      if (!t || !(t.source instanceof GitSource)) return;
+      if (!t || t.spec?.at || !(t.source instanceof GitSource)) return;
       const src = t.source;
       let refs;
       try {
@@ -1250,7 +1637,9 @@ export function activate(context: vscode.ExtensionContext): void {
         ],
         { title: "Show history starting from…", placeHolder: "The trunk is the first-parent line of this ref" }
       );
-      if (!picked) return;
+      if (!picked || history.current !== t || picked.label === current) return;
+      navigation.visit(currentLocation(), { ...currentLocation(), ref: picked.label });
+      updateNavigation();
       refByRoot.set(src.repo.root, picked.label);
       if (t.spec) void show(t.spec, nextViewStale());
     }),

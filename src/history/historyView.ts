@@ -1,6 +1,6 @@
 import * as path from "path";
 import * as vscode from "vscode";
-import { ChangedFile, Commit } from "../backend";
+import { ChangedFile, Commit, PropChange } from "../backend";
 import { describeError, isCancelled } from "../errors";
 import { log } from "../log";
 import { avatarDataUri } from "./avatar";
@@ -14,6 +14,8 @@ export interface Held {
   filters?: string;
   /** With filters: the last row once nothing older matches ("No more commits by brian"). */
   endText?: string;
+  /** A revision filter: at most one row, and no end row once it's listed. */
+  oneRevision?: boolean;
   /** Without filters: the scope row ("Folder: src/history") and its icon. */
   scopeLabel?: string;
   scopeIcon?: string;
@@ -112,6 +114,20 @@ export function scopedFiles(c: Commit): { inside: ChangedFile[]; outside: number
   return { inside, outside: (c.filesTotal ?? files.length) - inside.length };
 }
 
+/** svn: the folders under the commit's folder whose properties it changed. */
+export function scopedPropDirs(c: Commit): string[] {
+  return (c.propDirs ?? []).filter((d) => inDir(d, c.path));
+}
+
+/** Tooltip lines for a property change. */
+const PROP_TIPS: Record<PropChange, string> = {
+  only: "Changed only the file's properties (svn:eol-style, svn:keywords, …), not its text. Clicking shows the properties before and after.",
+  also: "Changed the file's properties (svn:eol-style, svn:keywords, …) as well as its text. Diff Properties (right-click) shows them before and after.",
+};
+
+/** What a row says about a property change: on its own, or with the text. */
+const PROP_WORDS: Record<PropChange, string> = { only: "properties only", also: "+ properties" };
+
 const FILE_ICONS: Record<string, [string, string]> = {
   A: ["diff-added", "gitDecoration.addedResourceForeground"],
   C: ["diff-added", "gitDecoration.addedResourceForeground"],
@@ -177,6 +193,10 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     return this.target;
   }
 
+  get loadedCommits(): Commit[] {
+    return (this.rootNodes ?? []).flatMap((n) => n.type === "commit" ? [n.commit] : []);
+  }
+
   /** Starts a new generation: results of older requests are dropped, and the requests aborted. */
   private bump(): void {
     this.generation++;
@@ -184,9 +204,17 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     this.abort = new AbortController();
   }
 
+  /** Whether the current target's first page failed to load (the view shows the error). */
+  private topFailed = false;
+
+  get failed(): boolean {
+    return this.topFailed;
+  }
+
   /** Shows a message instead of history (not under version control, errors, …). */
   showMessage(text: string, file?: vscode.Uri): void {
     this.bump();
+    this.topFailed = false;
     this.target = undefined;
     this.rootNodes = [];
     this.view.message = text;
@@ -220,6 +248,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     this.bump();
     if (target !== this.target) this.note = undefined;
     this.target = target;
+    this.topFailed = false;
     this.rootNodes = undefined;
     this.counts = undefined;
     this.scannedAll = { scanned: 0, matched: 0 };
@@ -383,7 +412,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
           if (gen !== this.generation) return [];
           this.pushedLine = page.pushedLine;
           this.search = { found: 0, scanned: 0, started };
-          const { nodes: body, cont } = this.pageNodes(page, page.level, undefined, undefined);
+          const { nodes: body, cont } = this.pageNodes(page, page.level, undefined, undefined, !!page.incoming?.commits.length);
           const nodes = [...this.incomingNodes(page), ...body];
           await this.settle(nodes, target.source, signal);
           if (gen !== this.generation) return [];
@@ -398,6 +427,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
         } catch (e) {
           if (gen !== this.generation) return [];
           this.rootNodes = [];
+          this.topFailed = true;
           this.view.message = describeError(e);
         }
       }
@@ -448,7 +478,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
   /** Server revisions the working copy doesn't have, then a separator row at BASE. */
   private incomingNodes(page: TopPage): Node[] {
     const inc = page.incoming;
-    if (!inc || (inc.commits.length === 0 && !inc.note)) return [];
+    if (!inc || (inc.commits.length === 0 && !inc.note && !inc.truncated)) return [];
     const nodes: Node[] = inc.commits.map((commit) => ({
       type: "commit",
       commit,
@@ -460,7 +490,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
       nodes.push({
         type: "info",
         key: "incoming-more",
-        text: "More incoming revisions not listed",
+        text: inc.commits.length ? "More incoming revisions not listed" : "Only the newest incoming revisions were searched",
         icon: "ellipsis",
         tooltip: "Only the newest are shown (see “stitch.logLimit”).",
       });
@@ -471,7 +501,8 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
       text: `──── ${inc.label} ────`,
       icon: "location",
       description: inc.description,
-      tooltip: inc.tooltip,
+      tooltip: this.target?.source.compareIncoming ? `${inc.tooltip}\n\nClick to compare with the incoming changes in one diff.` : inc.tooltip,
+      command: this.target?.source.compareIncoming ? { command: "stitch.compareIncoming", title: "Compare with Incoming Changes" } : undefined,
     });
     return nodes;
   }
@@ -503,7 +534,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
 
   /**
    * Top-level searches (svn filters): rows found and revisions looked at since the user last
-   * asked for more, when that was, and how many had been looked at when the first row was found.
+   * asked for more, and when that was.
    */
   private search: SearchProgress = { found: 0, scanned: 0, started: 0 };
 
@@ -512,7 +543,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
    * (`cont`: the caller continues it), "Search further" at the search's cap, or,
    * with filters, the end row once nothing older matches.
    */
-  private pageNodes(page: SourcePage, level: Level, before: Node | undefined, prior: Node | undefined): { nodes: Node[]; cont?: MoreNode } {
+  private pageNodes(page: SourcePage, level: Level, before: Node | undefined, prior: Node | undefined, hasIncoming = false): { nodes: Node[]; cont?: MoreNode } {
     const t = this.target!;
     const commits: Node[] = page.commits.map((commit) => ({ type: "commit", commit, level }));
     const nodes = this.withPushedLine(commits, prior);
@@ -520,7 +551,6 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     if (page.searched) {
       this.search.found += page.commits.length;
       this.search.scanned += page.searched.scanned;
-      if (this.search.found > 0) this.search.matchedAt ??= this.search.scanned;
       this.scannedAll.scanned += page.searched.scanned;
       this.scannedAll.matched += page.commits.length;
       this.updateHiddenCount();
@@ -532,7 +562,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
         if (more.mode === "searching") cont = more;
       }
       nodes.push(more);
-    } else if (t.held?.filters) {
+    } else if (t.held?.filters && !(t.held.oneRevision && (hasIncoming || page.commits.length > 0 || this.scannedAll.matched > 0))) {
       nodes.push({
         type: "info",
         key: "end",
@@ -552,6 +582,20 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
       const nodes: Node[] = [...inside]
         .sort((a, b) => a.path.localeCompare(b.path))
         .map((file) => ({ type: "file", file, commit, parent }));
+      // Folders can't be diffed (their properties aren't read), but they changed too.
+      for (const dir of scopedPropDirs(commit)) {
+        nodes.push({
+          type: "info",
+          key: `props:${dir}`,
+          text: dir === "" ? "/" : path.posix.basename(dir),
+          description: [dir === "" || path.posix.dirname(dir) === "." ? "" : path.posix.dirname(dir), "folder properties"].filter(Boolean).join(" · "),
+          icon: "folder",
+          tooltip:
+            `This revision changed the properties of the folder ${dir === "" ? "/" : dir} (svn:mergeinfo, svn:ignore, …). ` +
+            "Stitch can only show the properties of files, not of folders.",
+          parent,
+        });
+      }
       if (outside > 0) {
         nodes.push({
           type: "info",
@@ -563,7 +607,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
           parent,
         });
       }
-      if (nodes.length === 0) nodes.push({ type: "info", key: "no-files", text: "No files changed (properties only)", parent });
+      if (nodes.length === 0) nodes.push({ type: "info", key: "no-files", text: "No files changed", parent });
       return nodes;
     }
     const files = [...(commit.files ?? [])].sort(
@@ -763,6 +807,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
       if (c.status?.startsWith("C") && c.oldPath) bits.push(`copied from /${c.oldPath}@${c.parents[0]}`);
       if (c.status?.startsWith("A")) bits.push("added");
       if (c.status?.startsWith("D")) bits.push("deleted");
+      if (c.props) bits.push(PROP_WORDS[c.props]);
     }
     const refs = shortRefs(c.refs);
     if (refs.length) bits.push(refs.join(", "));
@@ -771,7 +816,8 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     // A bubble with the author's initial, colored per author.
     item.iconPath = vscode.Uri.parse(avatarDataUri(c.author));
     const kind = c.isMerge && !t?.source.flat ? "merge" : "commit";
-    item.contextValue = scoped ? `stitch.scoped.${kind}` : `stitch.${kind}`;
+    // ".props": the row's file had its properties changed (Diff Properties).
+    item.contextValue = scoped ? `stitch.scoped.${kind}` : `stitch.${kind}${c.props ? ".props" : ""}`;
     item.tooltip = this.tooltip(c, node.incoming ? node.incomingNote : undefined, node.incoming ? undefined : c.unpushed);
     item.command = scoped
       ? { command: "stitch.openCommit", title: "Open Changes", arguments: [c] }
@@ -809,12 +855,13 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     const item = new vscode.TreeItem(path.posix.basename(f.path), vscode.TreeItemCollapsibleState.None);
     const dir = path.posix.dirname(f.path);
     const isThis = f.path === node.commit.path;
-    item.description = [dir === "." ? "" : dir, isThis ? "this file" : ""].filter(Boolean).join(" · ");
+    item.description = [dir === "." ? "" : dir, isThis ? "this file" : "", f.props ? PROP_WORDS[f.props] : ""].filter(Boolean).join(" · ");
     const [icon, color] = FILE_ICONS[f.status[0]] ?? ["diff-modified", "gitDecoration.modifiedResourceForeground"];
     item.iconPath = new vscode.ThemeIcon(icon, new vscode.ThemeColor(color));
     const from = f.oldPath ? ` (from ${f.oldPath}${f.fromRev && f.status !== "R" ? `@${f.fromRev}` : ""})` : "";
-    item.tooltip = `${STATUS_WORDS[f.status[0]] ?? f.status}: ${f.path}${from}`;
-    item.contextValue = "stitch.file";
+    const props = f.props ? `\n\n${PROP_TIPS[f.props]}` : "";
+    item.tooltip = `${STATUS_WORDS[f.status[0]] ?? f.status}: ${f.path}${from}${props}`;
+    item.contextValue = f.props ? "stitch.file.props" : "stitch.file";
     item.command = { command: "stitch.diffFile", title: "Diff File", arguments: [node] };
     return item;
   }
@@ -836,6 +883,7 @@ export class HistoryView implements vscode.TreeDataProvider<Node>, vscode.Dispos
     }
     // Paths and messages come from the repository: always escaped, and the tooltip is never trusted (no command links).
     if (c.oldPath && c.oldPath !== c.path) md.appendMarkdown(`\n\nPreviously ${escapeMd(c.oldPath)}`);
+    if (c.props) md.appendMarkdown(`\n\n_${escapeMd(PROP_TIPS[c.props])}_`);
     return md;
   }
 

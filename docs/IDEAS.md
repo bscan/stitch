@@ -16,13 +16,13 @@ These are features that were suggested but not chosen yet. When one is chosen, r
 - **Compare two selected revisions.** Select two rows and diff them.
 - **Issue links.** Turn `PROJ-123` in commit messages into links. SVN working copies often carry TortoiseSVN's `bugtraq:url` / `bugtraq:logregex` properties, which Stitch can read from `.svn/`. The catch is that an untrusted working copy would then choose where the links point, so this probably needs a machine-scoped setting instead of, or on top of, those properties.
 - **Open in web viewer.** Open a revision in the server's web UI (ViewVC, GitLab, GitHub, …). It needs a URL template setting. Don't take the URL from the remote: remote URLs can carry credentials (see the stale-fetch decision in CONTEXT.md).
-- **SVN property changes.** Show property differences between BASE and working (`svn:mergeinfo`, `svn:executable`, `svn:eol-style`). This would close the "property-only changes don't count as modifications" limitation.
+- **SVN property changes in the working copy.** History shows committed property changes (from `file-revs-report`), but not local ones. Show property differences between BASE and working (`svn:mergeinfo`, `svn:executable`, `svn:eol-style`): all local, from `NODES.properties` vs `ACTUAL_NODE.properties` (1.7+) and `prop-base/` vs `props/*.svn-work` (1.6). This would close the "property-only changes don't count as modifications" limitation.
+- **SVN folder properties in history** (`svn:mergeinfo`, `svn:ignore`). `file-revs-report` refuses folders, so this needs a Depth 0 `PROPFIND` on `!svn/rvr/<rev>/<path>`: read-only, but a new method for `dav.ts`'s allowlist (a rule change). Parsed `svn:mergeinfo` could then also replace the `mayBeMerge` guess (any property change on the file or a parent) and be summarized as `svn diff` does ("Merged /branches/x:r5-7").
 - **Explorer badges.** Mark modified SVN files in the Explorer. Without file watchers (see Troubleshooting in the README), this can only cover files Stitch has already checked.
 - **HTTP Basic auth.** Not needed for the current servers, which allow anonymous read. If it's added, credentials must never go to a URL that an untrusted working copy chose (see the residual risk under "Enabled in untrusted workspaces" in CONTEXT.md).
 
 ## Medium (left out of history scope and filters)
 
-- **Text added or removed.** A filter for commits that added or removed a string: `git log -S` on git, and the same revision walk as the line filter on SVN (one GET per revision).
 - **Filter inside merges and incoming.** In a filtered view, merge rows still expand to all their commits (svn), and incoming revisions aren't filtered by line range.
 - **`.stitch.yaml` repository list.** Read the workspace's repositories from a file instead of scanning the workspace folders and their immediate children.
 

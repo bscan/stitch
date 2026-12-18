@@ -2,8 +2,9 @@ import * as assert from "assert";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import * as path from "path";
-import { Commit, previousDiff } from "../src/backend";
-import { decodeText, formatDiff, unifiedHunks } from "../src/history/patch";
+import { Commit, fileDiff, previousDiff } from "../src/backend";
+import { decodeText, formatCommitDiff, formatDiff, propsSection, propText, unifiedHunks } from "../src/history/patch";
+import { applyPropChanges, Props, renderProps } from "../src/svn/props";
 import { buildArgv } from "../src/git/exec";
 import { parseLog, toCommits } from "../src/git/parse";
 import { fetchNote, relativeTime, shortRefs, staleFetchMs } from "../src/history/format";
@@ -136,6 +137,37 @@ describe("svn changed files", function () {
       { path: "trunk/b.txt", status: "R", oldPath: "trunk/a.txt", fromRev: "6" },
       { path: "trunk/c.txt", status: "C", oldPath: "trunk/x.txt", fromRev: "6" },
     ]);
+  });
+
+  it("lists files a merge brought in as added (or modified), not as copies of the branch", function () {
+    // What svn 1.14 commits for `svn merge -c4 ^/branches/b; svn merge -c6 ^/branches/b`, where r4
+    // added new.txt on the branch and r6 edited it: a copy from r4, with r6's edit on top.
+    const { files } = changedFiles(
+      item([
+        { action: "M", path: "/trunk", kind: "dir", propMods: true },
+        { action: "A", path: "/trunk/new.txt", kind: "file", copyFromPath: "/branches/b/new.txt", copyFromRev: 4 },
+        { action: "R", path: "/trunk/old.txt", kind: "file", copyFromPath: "/branches/b/old.txt", copyFromRev: 5 },
+        { action: "A", path: "/trunk/dir", kind: "dir", copyFromPath: "/branches/b/dir", copyFromRev: 4 },
+        { action: "M", path: "/trunk/dir/x.txt", kind: "file" },
+        // A move inside the target stays a move.
+        { action: "A", path: "/trunk/moved.txt", kind: "file", copyFromPath: "/trunk/gone.txt", copyFromRev: 6 },
+        { action: "D", path: "/trunk/gone.txt", kind: "file" },
+      ])
+    );
+    assert.deepStrictEqual(files, [
+      { path: "trunk/dir/x.txt", status: "A", fromRev: "6" },
+      { path: "trunk/moved.txt", status: "R", oldPath: "trunk/gone.txt", fromRev: "6" },
+      { path: "trunk/new.txt", status: "A", fromRev: "6" },
+      { path: "trunk/old.txt", status: "M", fromRev: "6" },
+    ]);
+    const c = toCommit(item([
+      { action: "M", path: "/trunk", kind: "dir", propMods: true },
+      { action: "A", path: "/trunk/new.txt", kind: "file", copyFromPath: "/branches/b/new.txt", copyFromRev: 4 },
+    ]), "/trunk").commit;
+    assert.deepStrictEqual(fileDiff(c, c.files![0]).left, { kind: "empty", path: "trunk/new.txt" });
+    // Without a property change (no merge), a copy from a branch is still a copy.
+    const plain = changedFiles(item([{ action: "A", path: "/trunk/new.txt", kind: "file", copyFromPath: "/branches/b/new.txt", copyFromRev: 4 }]));
+    assert.strictEqual(plain.files[0].status, "C");
   });
 
   it(`keeps at most ${MAX_FILES} files per revision, always including the history's own file`, function () {
@@ -481,6 +513,81 @@ describe("Copy Diff (patch.ts)", function () {
     const bin = formatDiff({ vcs: "git", commit: commit(), left: { side: left, text: undefined }, right: { side: right, text: "x" } });
     assert.match(bin, /Binary files \/dev\/null and b\/trunk\/a.txt differ\n$/);
   });
+
+  it("keeps SVN moves, copies and empty additions and deletions even when the texts match", function () {
+    const c = commit({ rev: "9", parents: ["8"] });
+    const files = [
+      { path: "moved", oldPath: "original", status: "R" },
+      { path: "copy", oldPath: "source", status: "C" },
+      { path: "added", status: "A" },
+      { path: "deleted", status: "D" },
+    ].map((file) => {
+      const { left, right } = fileDiff(c, file);
+      const text = file.oldPath ? "unchanged\n" : "";
+      return { left: { side: left, text }, right: { side: right, text } };
+    });
+    const diff = formatCommitDiff({ vcs: "svn", commit: c, files });
+    assert.match(diff, /--- original\t\(revision 8\)\n\+\+\+ moved\t\(revision 9\)/);
+    assert.match(diff, /--- source\t\(revision 8\)\n\+\+\+ copy\t\(revision 9\)/);
+    assert.match(diff, /--- added\t\(nonexistent\)\n\+\+\+ added\t\(revision 9\)/);
+    assert.match(diff, /--- deleted\t\(revision 8\)\n\+\+\+ deleted\t\(nonexistent\)/);
+  });
+
+  it("formats a whole commit: the header once, then each file", function () {
+    const c = commit({ rev: "42", shortRev: "r42", parents: ["41"], body: "", path: "trunk" });
+    const a = fileDiff(c, { path: "trunk/a.txt", status: "M", fromRev: "41" });
+    const b = fileDiff(c, { path: "trunk/b.txt", status: "A" });
+    const p = fileDiff(c, { path: "trunk/p.txt", status: "M", fromRev: "41" });
+    const rule = "-".repeat(72);
+    const svn = formatCommitDiff({
+      vcs: "svn",
+      commit: c,
+      files: [
+        { left: { side: a.left, text: "x\n" }, right: { side: a.right, text: "y\n" } },
+        { left: { side: b.left, text: "" }, right: { side: b.right, text: "new\n" } },
+        { left: { side: p.left, text: "same\n" }, right: { side: p.right, text: "same\n" } }, // properties only: left out
+      ],
+      omitted: 2,
+      tzOffset: 300,
+    });
+    assert.strictEqual(
+      svn,
+      [
+        rule,
+        "r42 | Ann | 2026-11-08 04:05:07 -0500 (Sun, 08 Nov 2026) | 1 line",
+        "",
+        "Fix the thing",
+        rule,
+        "",
+        "Index: trunk/a.txt",
+        "=".repeat(67),
+        "--- trunk/a.txt\t(revision 41)",
+        "+++ trunk/a.txt\t(revision 42)",
+        "@@ -1 +1 @@",
+        "-x",
+        "+y",
+        "Index: trunk/b.txt",
+        "=".repeat(67),
+        "--- trunk/b.txt\t(nonexistent)",
+        "+++ trunk/b.txt\t(revision 42)",
+        "@@ -0,0 +1 @@",
+        "+new",
+        "",
+        "(2 more files changed in this commit, not listed by the server)",
+        "",
+      ].join("\n")
+    );
+    const git = formatCommitDiff({
+      vcs: "git",
+      commit: commit(),
+      files: [
+        { left: { side: a.left, text: "x\n" }, right: { side: a.right, text: "y\n" } },
+        { left: { side: b.left, text: "" }, right: { side: b.right, text: "new\n" } },
+      ],
+    });
+    assert.strictEqual(git.match(/^commit /gm)?.length, 1);
+    assert.match(git, /\n\ndiff --git a\/trunk\/a.txt b\/trunk\/a.txt\n--- a\/trunk\/a.txt\n\+\+\+ b\/trunk\/a.txt\n@@ -1 \+1 @@\n-x\n\+y\ndiff --git a\/trunk\/b.txt b\/trunk\/b.txt\n--- \/dev\/null\n\+\+\+ b\/trunk\/b.txt\n@@ -0,0 \+1 @@\n\+new\n$/);
+  });
 });
 
 describe("revertHunk", function () {
@@ -531,28 +638,17 @@ describe("revertHunk", function () {
 });
 
 describe("searchGoesOn", function () {
-  const lines = { searchCap: 1000, searchMin: 200, searchAfterMatch: 20 };
-  const at = (scanned: number, matchedAt?: number, started = 0) => ({ found: matchedAt === undefined ? 0 : 1, scanned, started, matchedAt });
-  it("searches at least searchMin revisions, even after a match", function () {
-    assert.strictEqual(searchGoesOn(at(5, 5), lines, 0), true);
-    assert.strictEqual(searchGoesOn(at(150, 5), lines, 0), true);
-    assert.strictEqual(searchGoesOn(at(200, 5), lines, 0), false);
+  const limits = { searchCap: 1000 };
+  const at = (scanned: number, found = 0, started = 0) => ({ found, scanned, started });
+  it("runs to the cap, matches or not", function () {
+    assert.strictEqual(searchGoesOn(at(5, 1), limits, 0), true);
+    assert.strictEqual(searchGoesOn(at(220, 3), limits, 0), true); // used to stop here, 20 past a match
+    assert.strictEqual(searchGoesOn(at(999), limits, 0), true);
+    assert.strictEqual(searchGoesOn(at(1000), limits, 0), false);
   });
-  it("runs on until the first match, then searchAfterMatch further", function () {
-    assert.strictEqual(searchGoesOn(at(500), lines, 0), true);
-    assert.strictEqual(searchGoesOn(at(515, 500), lines, 0), true);
-    assert.strictEqual(searchGoesOn(at(520, 500), lines, 0), false);
-    assert.strictEqual(searchGoesOn(at(205, 190), lines, 0), true); // a late match still gets its tail
-  });
-  it("stops at the cap and after SEARCH_TIME_MS, whatever else holds", function () {
-    assert.strictEqual(searchGoesOn(at(1000), lines, 0), false);
-    assert.strictEqual(searchGoesOn(at(10), lines, SEARCH_TIME_MS - 1), true);
-    assert.strictEqual(searchGoesOn(at(10), lines, SEARCH_TIME_MS), false);
-  });
-  it("author and message searches (no min or tail) run to the cap", function () {
-    const scan = { searchCap: 1000 };
-    assert.strictEqual(searchGoesOn({ found: 3, scanned: 900, started: 0, matchedAt: 100 }, scan, 0), true);
-    assert.strictEqual(searchGoesOn({ found: 3, scanned: 1000, started: 0, matchedAt: 100 }, scan, 0), false);
+  it("stops after SEARCH_TIME_MS", function () {
+    assert.strictEqual(searchGoesOn(at(10), limits, SEARCH_TIME_MS - 1), true);
+    assert.strictEqual(searchGoesOn(at(10), limits, SEARCH_TIME_MS), false);
   });
 });
 
@@ -675,5 +771,168 @@ describe("parseFileRevs / PageTexts", function () {
   it("refuses a list that isn't strictly newest first", function () {
     assert.throws(() => new PageTexts([{ rev: 3, path: "/f" }, { rev: 5, path: "/f" }], 5), /newest-first/);
     assert.throws(() => new PageTexts([{ rev: 5, path: "/f" }, { rev: 5, path: "/f" }], 5), /newest-first/);
+  });
+});
+
+describe("svn properties", function () {
+  const p = (o: Record<string, string | Uint8Array>): Props =>
+    new Map(Object.entries(o).map(([k, v]) => [k, typeof v === "string" ? Buffer.from(v) : v]));
+
+  it("renders a property list for a diff tab: sorted, multi-line values below their name, odd bytes escaped", function () {
+    assert.strictEqual(renderProps(new Map()), "(no properties)\n");
+    assert.strictEqual(
+      renderProps(p({ "svn:eol-style": "native", list: "a\nb\n", empty: "", bin: Buffer.from([0x78, 0x01, 0xff, 0x79]), ctl: "a\x07b", note: "one\ntwo" })),
+      [
+        "bin = x\\x01\\xffy",
+        "ctl = a\\x07b",
+        "empty =",
+        "list =",
+        "    a",
+        "    b",
+        "note =",
+        "    one",
+        "    two",
+        "svn:eol-style = native",
+        "",
+      ].join("\n")
+    );
+  });
+
+  it("prints property changes like svn diff", function () {
+    // svn diff -c 3 on the test server's props repository.
+    const left = p({ list: "a\nb\nc\nd\ne\nf\ng\n", "svn:eol-style": "native", same: "x" });
+    const right = p({ list: "a\nb\nc\nd changed\ne\nf\ng\n", "svn:eol-style": "LF", "svn:executable": "*", same: "x" });
+    assert.strictEqual(
+      propsSection("trunk/p.txt", left, right),
+      [
+        "Property changes on: trunk/p.txt",
+        "_".repeat(67),
+        "Modified: list",
+        "## -1,7 +1,7 ##",
+        " a",
+        " b",
+        " c",
+        "-d",
+        "+d changed",
+        " e",
+        " f",
+        " g",
+        "Modified: svn:eol-style",
+        "## -1 +1 ##",
+        "-native",
+        "\\ No newline at end of property",
+        "+LF",
+        "\\ No newline at end of property",
+        "Added: svn:executable",
+        "## -0,0 +1 ##",
+        "+*",
+        "\\ No newline at end of property",
+        "",
+      ].join("\n")
+    );
+    // An empty value has no hunk; a deleted one shows what it was.
+    assert.strictEqual(
+      propsSection("f", p({ note: "first\nsecond\n" }), p({ empty: "" })),
+      ["Property changes on: f", "_".repeat(67), "Added: empty", "Deleted: note", "## -1,2 +0,0 ##", "-first", "-second", ""].join("\n")
+    );
+    assert.strictEqual(propsSection("f", left, left), "");
+    assert.strictEqual(propText(Buffer.from([0x78, 0xff])), "x\xff");
+  });
+
+  it("reads property changes from a file-revs-report: set (plain, base64, empty) and removed", function () {
+    const xml =
+      '<?xml version="1.0" encoding="utf-8"?><S:file-revs-report xmlns:S="svn:" xmlns:D="DAV:">' +
+      '<S:file-rev path="/trunk/p.txt" rev="7"><S:rev-prop name="svn:log">x</S:rev-prop>' +
+      '<S:set-prop name="list">a\nb\n</S:set-prop><S:set-prop name="bin" encoding="base64">eAH/eQ==\n</S:set-prop>' +
+      '<S:set-prop name="empty"></S:set-prop><S:set-prop name="amp">a &amp; b</S:set-prop><S:txdelta>U1ZOAA==</S:txdelta></S:file-rev>' +
+      '<S:file-rev path="/trunk/p.txt" rev="8"><S:remove-prop name="list"/></S:file-rev></S:file-revs-report>';
+    const [r7, r8] = parseFileRevs(xml);
+    assert.deepStrictEqual(r7.props, p({ list: "a\nb\n", bin: Buffer.from([0x78, 0x01, 0xff, 0x79]), empty: "", amp: "a & b" }));
+    assert.deepStrictEqual(r8.props, new Map([["list", null]]));
+    assert.deepStrictEqual(applyPropChanges(applyPropChanges(new Map(), r7.props!), r8.props!), p({ bin: Buffer.from([0x78, 0x01, 0xff, 0x79]), empty: "", amp: "a & b" }));
+  });
+
+  it("marks files whose properties changed: only them, or with the text; and lists folders whose properties changed", function () {
+    const item = (rev: number, paths: LogItem["paths"]): LogItem => ({ rev, paths, hasChildren: false, subtractive: false, children: [] });
+    // What the props repository's log says (svn 1.14): r3, r4, r8 and r9.
+    const r3 = item(3, [{ action: "M", path: "/trunk/p.txt", kind: "file", textMods: false, propMods: true }]);
+    const r4 = item(4, [{ action: "M", path: "/trunk/p.txt", kind: "file", textMods: true, propMods: true }]);
+    const r8 = item(8, [
+      { action: "D", path: "/trunk/p.txt", kind: "file", textMods: false, propMods: false },
+      { action: "A", path: "/trunk/r.txt", kind: "file", copyFromPath: "/trunk/p.txt", copyFromRev: 7, textMods: false, propMods: true },
+    ]);
+    const r9 = item(9, [
+      { action: "M", path: "/trunk", kind: "dir", textMods: false, propMods: true },
+      { action: "M", path: "/trunk/q.txt", kind: "file", textMods: false, propMods: true },
+      { action: "M", path: "/trunk/r.txt", kind: "file", textMods: false, propMods: true },
+    ]);
+    const added = item(2, [{ action: "A", path: "/trunk/p.txt", kind: "file", textMods: true, propMods: true }]);
+    const textOnly = item(5, [{ action: "M", path: "/trunk/p.txt", kind: "file", textMods: true, propMods: false }]);
+    assert.strictEqual(toCommit(r3, "/trunk/p.txt").commit.props, "only");
+    assert.strictEqual(toCommit(r4, "/trunk/p.txt").commit.props, "also");
+    assert.strictEqual(toCommit(textOnly, "/trunk/p.txt").commit.props, undefined);
+    // A new file's text shows as added, so its properties come "also".
+    assert.strictEqual(toCommit(added, "/trunk/p.txt").commit.props, "also");
+    assert.deepStrictEqual(changedFiles(added).files, [{ path: "trunk/p.txt", status: "A", fromRev: "1", props: "also" }]);
+    // A rename compares with the copy source, as svn's flags do.
+    const moved = toCommit(r8, "/trunk/r.txt").commit;
+    assert.strictEqual(moved.props, "only");
+    assert.deepStrictEqual(moved.files, [{ path: "trunk/r.txt", status: "R", oldPath: "trunk/p.txt", fromRev: "7", props: "only" }]);
+    const both = toCommit(r9, "/trunk/r.txt").commit;
+    assert.deepStrictEqual(both.propDirs, ["trunk"]);
+    assert.deepStrictEqual(
+      both.files!.map((f) => [f.path, f.props]),
+      [["trunk/q.txt", "only"], ["trunk/r.txt", "only"]]
+    );
+    // A folder's history: its own property change is a folder entry, not the row's.
+    const folder = toCommit(r9, "/trunk", true).commit;
+    assert.strictEqual(folder.props, undefined);
+    assert.deepStrictEqual(folder.propDirs, ["trunk"]);
+    assert.strictEqual(toCommit(r3, "/trunk/p.txt").commit.propDirs, undefined);
+    // A copy from a branch that a merge brought in: never "only" (svn compares with the branch's copy).
+    const merged = changedFiles(item(6, [
+      { action: "M", path: "/trunk", kind: "dir", propMods: true },
+      { action: "A", path: "/trunk/new.txt", kind: "file", copyFromPath: "/branches/b/new.txt", copyFromRev: 4, textMods: false, propMods: true },
+    ]));
+    assert.deepStrictEqual(merged.files, [{ path: "trunk/new.txt", status: "A", fromRev: "5", props: "also" }]);
+  });
+
+  it("Copy Diff keeps a file whose properties changed though its text didn't, and names folders whose properties changed", function () {
+    const commit: Commit = {
+      rev: "9", shortRev: "r9", parents: ["8"], author: "alice", email: "", date: new Date(Date.UTC(2026, 11, 18)),
+      subject: "props", body: "", refs: [], isMerge: false, isPullMerge: false, path: "trunk",
+    };
+    const side = (rev: string, path: string) => ({ kind: "rev" as const, rev, path });
+    const file = (path: string, before: Props | undefined, after: Props | undefined) => ({
+      left: { side: side("8", path), text: "same\n", props: before },
+      right: { side: side("9", path), text: "same\n", props: after },
+    });
+    const out = formatCommitDiff({
+      vcs: "svn",
+      commit,
+      files: [file("trunk/q.txt", new Map(), p({ color: "red" })), file("trunk/s.txt", p({ a: "1" }), p({ a: "1" })), file("trunk/t.txt", undefined, undefined)],
+      folderProps: ["trunk"],
+      tzOffset: 0,
+    });
+    const body = out.slice(out.indexOf("Index:"));
+    assert.strictEqual(
+      body,
+      [
+        "Index: trunk/q.txt",
+        "=".repeat(67),
+        "--- trunk/q.txt\t(revision 8)",
+        "+++ trunk/q.txt\t(revision 9)",
+        "",
+        "Property changes on: trunk/q.txt",
+        "_".repeat(67),
+        "Added: color",
+        "## -0,0 +1 ##",
+        "+red",
+        "\\ No newline at end of property",
+        "",
+        "(Properties of the folder trunk changed too; Stitch can't show folder properties.)",
+        "",
+      ].join("\n")
+    );
   });
 });

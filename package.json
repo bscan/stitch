@@ -46,6 +46,25 @@
     },
     "commands": [
       {
+        "command": "stitch.back",
+        "title": "Go Back in History",
+        "category": "Stitch",
+        "icon": "$(arrow-left)",
+        "enablement": "stitch.canBack"
+      },
+      {
+        "command": "stitch.forward",
+        "title": "Go Forward in History",
+        "category": "Stitch",
+        "icon": "$(arrow-right)",
+        "enablement": "stitch.canForward"
+      },
+      {
+        "command": "stitch.showFileHistory",
+        "title": "Show File History",
+        "category": "Stitch"
+      },
+      {
         "command": "stitch.openChanges",
         "title": "Open Changes",
         "category": "Stitch",
@@ -96,13 +115,23 @@
         "category": "Stitch"
       },
       {
+        "command": "stitch.diffProperties",
+        "title": "Diff Properties",
+        "category": "Stitch"
+      },
+      {
         "command": "stitch.openRevision",
         "title": "Open This Revision",
         "category": "Stitch"
       },
       {
         "command": "stitch.copyRevision",
-        "title": "Copy Revision",
+        "title": "Copy Revision Number",
+        "category": "Stitch"
+      },
+      {
+        "command": "stitch.copyCommitHash",
+        "title": "Copy Commit Hash",
         "category": "Stitch"
       },
       {
@@ -154,6 +183,11 @@
         "category": "Stitch"
       },
       {
+        "command": "stitch.compareIncoming",
+        "title": "Compare with Incoming Changes",
+        "category": "Stitch"
+      },
+      {
         "command": "stitch.searchFurther",
         "title": "Search Further",
         "category": "Stitch",
@@ -163,37 +197,52 @@
     "menus": {
       "view/title": [
         {
+          "command": "stitch.back",
+          "when": "view == stitch.history && (stitch.canBack || stitch.canForward)",
+          "group": "navigation@1"
+        },
+        {
+          "command": "stitch.forward",
+          "when": "view == stitch.history && (stitch.canBack || stitch.canForward)",
+          "group": "navigation@2"
+        },
+        {
           "command": "stitch.filter",
           "when": "view == stitch.history && !stitch.filtered",
-          "group": "navigation@0"
+          "group": "navigation@3"
         },
         {
           "command": "stitch.filterActive",
           "when": "view == stitch.history && stitch.filtered",
-          "group": "navigation@0"
+          "group": "navigation@3"
         },
         {
           "command": "stitch.clear",
           "when": "view == stitch.history && stitch.held",
-          "group": "navigation@1"
+          "group": "navigation@4"
         },
         {
           "command": "stitch.pickRef",
-          "when": "view == stitch.history && stitch.kind == git",
-          "group": "navigation@2"
+          "when": "view == stitch.history && stitch.kind == git && !stitch.historical",
+          "group": "navigation@5"
         },
         {
           "command": "stitch.fetch",
           "when": "view == stitch.history && stitch.kind == git && stitch.canFetch && isWorkspaceTrusted",
-          "group": "navigation@3"
+          "group": "navigation@6"
         },
         {
           "command": "stitch.refresh",
           "when": "view == stitch.history",
-          "group": "navigation@4"
+          "group": "navigation@7"
         }
       ],
       "view/item/context": [
+        {
+          "command": "stitch.showFileHistory",
+          "when": "view == stitch.history && viewItem =~ /^stitch\\.file(\\.props)?$/",
+          "group": "2_open@1"
+        },
         {
           "command": "stitch.diffWithPrevious",
           "when": "view == stitch.history && viewItem =~ /^stitch\\.(commit|merge)/",
@@ -201,8 +250,13 @@
         },
         {
           "command": "stitch.diffWithWorking",
-          "when": "view == stitch.history && viewItem =~ /^stitch\\.(commit|merge)/",
+          "when": "view == stitch.history && !stitch.historical && viewItem =~ /^stitch\\.(commit|merge)/",
           "group": "1_diff@2"
+        },
+        {
+          "command": "stitch.diffProperties",
+          "when": "view == stitch.history && viewItem =~ /^stitch\\.(commit|merge|file)\\.props$/",
+          "group": "1_diff@3"
         },
         {
           "command": "stitch.openRevision",
@@ -211,17 +265,22 @@
         },
         {
           "command": "stitch.copyRevision",
-          "when": "view == stitch.history && viewItem =~ /^stitch\\.(scoped\\.)?(commit|merge)$/",
+          "when": "view == stitch.history && stitch.kind == svn && viewItem =~ /^stitch\\.(scoped\\.)?(commit|merge)(\\.props)?$/",
+          "group": "3_copy@1"
+        },
+        {
+          "command": "stitch.copyCommitHash",
+          "when": "view == stitch.history && stitch.kind == git && viewItem =~ /^stitch\\.(scoped\\.)?(commit|merge)(\\.props)?$/",
           "group": "3_copy@1"
         },
         {
           "command": "stitch.copyDiff",
-          "when": "view == stitch.history && viewItem =~ /^stitch\\.(commit|merge|file)$/",
+          "when": "view == stitch.history && viewItem =~ /^stitch\\.((scoped\\.)?(commit|merge)|file)(\\.props)?$/",
           "group": "3_copy@2"
         },
         {
           "command": "stitch.onlyAuthor",
-          "when": "view == stitch.history && viewItem =~ /^stitch\\.(scoped\\.)?(commit|merge)$/",
+          "when": "view == stitch.history && viewItem =~ /^stitch\\.(scoped\\.)?(commit|merge)(\\.props)?$/",
           "group": "4_filter@1"
         },
         {
@@ -236,6 +295,14 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "stitch.showFileHistory",
+          "when": "false"
+        },
+        {
+          "command": "stitch.pickRef",
+          "when": "!stitch.historical"
+        },
         {
           "command": "stitch.openChanges",
           "when": "stitch.kind == svn"
@@ -257,11 +324,19 @@
           "when": "false"
         },
         {
+          "command": "stitch.diffProperties",
+          "when": "false"
+        },
+        {
           "command": "stitch.openRevision",
           "when": "false"
         },
         {
           "command": "stitch.copyRevision",
+          "when": "false"
+        },
+        {
+          "command": "stitch.copyCommitHash",
           "when": "false"
         },
         {
@@ -290,6 +365,10 @@
         },
         {
           "command": "stitch.openCommit",
+          "when": "false"
+        },
+        {
+          "command": "stitch.compareIncoming",
           "when": "false"
         },
         {

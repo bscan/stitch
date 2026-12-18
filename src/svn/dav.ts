@@ -9,6 +9,7 @@
 import * as http from "http";
 import * as https from "https";
 import { bytes, elapsed, log } from "../log";
+import { applyPropChanges, PropChanges, Props } from "./props";
 import { applySvndiff } from "./svndiff";
 import { encodeReposPath } from "./svnBackend";
 import { child, parseXml, textOf, XmlElement } from "./xml";
@@ -199,6 +200,7 @@ export interface LogOptions {
   start: number;
   end: number;
   limit?: number;
+  stopOnCopy?: boolean;
   includeMerged?: boolean;
 }
 
@@ -275,6 +277,7 @@ export function logReportBody(o: LogOptions): string {
     `<S:end-revision>${o.end}</S:end-revision>` +
     (o.limit ? `<S:limit>${o.limit}</S:limit>` : "") +
     "<S:discover-changed-paths/>" +
+    (o.stopOnCopy ? "<S:strict-node-history/>" : "") +
     (o.includeMerged ? "<S:include-merged-revisions/>" : "") +
     "<S:revprop>svn:author</S:revprop><S:revprop>svn:date</S:revprop><S:revprop>svn:log</S:revprop>" +
     "<S:path></S:path>" +
@@ -292,6 +295,11 @@ export interface FileRev {
   /** Absolute repository path ("/trunk/a.txt"). */
   path: string;
   delta?: Buffer;
+  /**
+   * Its property changes against the revision delivered before it; the first one's are
+   * against none, so they're all of its properties. A null value: the property was removed.
+   */
+  props?: PropChanges;
 }
 
 export function fileRevsBody(start: number, end: number): string {
@@ -315,7 +323,16 @@ export function parseFileRevs(xml: string): FileRev[] {
     const rev = parseInt(el.attrs.rev ?? "", 10);
     if (!Number.isFinite(rev)) throw new DavError("Unexpected file-revs response from the server", "protocol");
     const delta = child(el, "txdelta");
-    out.push({ rev, path: el.attrs.path ?? "", delta: delta ? Buffer.from(delta.text.replace(/\s+/g, ""), "base64") : undefined });
+    const props: PropChanges = new Map();
+    for (const c of el.children) {
+      const name = c.attrs.name;
+      if (name === undefined) continue;
+      // A value that isn't XML-safe (binary, control characters) comes base64-encoded.
+      if (c.name === "set-prop") {
+        props.set(name, c.attrs.encoding === "base64" ? Buffer.from(c.text.replace(/\s+/g, ""), "base64") : Buffer.from(c.text, "utf8"));
+      } else if (c.name === "remove-prop") props.set(name, null);
+    }
+    out.push({ rev, path: el.attrs.path ?? "", delta: delta ? Buffer.from(delta.text.replace(/\s+/g, ""), "base64") : undefined, props });
   }
   return out;
 }
@@ -326,8 +343,13 @@ export function textsOf(revs: FileRev[]): Buffer[] {
   return revs.map((r) => (text = r.delta ? applySvndiff(text, r.delta) : text));
 }
 
+/** File property lists kept per client (they never change at a fixed revision). */
+const MAX_CACHED_PROPS = 64;
+
 export class DavClient {
   private readonly infos = new Map<string, { p: Promise<RepoInfo>; failedAt?: number }>();
+  /** Properties by root URL, revision and path: a diff tab and Copy Diff ask for the same ones. */
+  private readonly propsCache = new Map<string, Promise<Props>>();
   /** Per repository root: the youngest revision in the last OPTIONS answer, and when it came. */
   private readonly seen = new Map<string, { rev: number; at: number }>();
 
@@ -419,6 +441,32 @@ export class DavClient {
       `revisions of ${path}@${peg}`
     );
     return parseFileRevs(res.body.toString("utf8"));
+  }
+
+  /**
+   * A file's properties at a revision, like `svn proplist -v`. The read-only way over
+   * HTTP without PROPFIND: a file-revs-report of that one revision delivers the last
+   * change at or before it, with its property changes against none (all of them).
+   * The text comes along as a delta and is dropped. Files only: the report refuses
+   * folders. Cached.
+   */
+  props(info: RepoInfo, rev: number, path: string, signal?: AbortSignal): Promise<Props> {
+    const key = `${info.rootUrl}\n${rev}\n${path.replace(/^\/+/, "")}`;
+    let p = this.propsCache.get(key);
+    if (p) {
+      this.propsCache.delete(key);
+      this.propsCache.set(key, p);
+      return p;
+    }
+    p = this.fileRevs(info, path, rev, rev, signal).then((revs) => {
+      const props: Props = new Map();
+      for (const r of revs) if (r.props) applyPropChanges(props, r.props);
+      return props;
+    });
+    p.catch(() => this.propsCache.delete(key));
+    this.propsCache.set(key, p);
+    if (this.propsCache.size > MAX_CACHED_PROPS) this.propsCache.delete(this.propsCache.keys().next().value as string);
+    return p;
   }
 
   /**

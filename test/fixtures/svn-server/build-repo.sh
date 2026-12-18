@@ -43,6 +43,18 @@
 #   r23 e emptied (0 bytes)       r24 e refilled ("again N")   r25 edit e (line 7)
 #   r26–r90 edit p (line i%30+1 in r<i>), renamed p.txt -> q.txt in r55 (no edit):
 #       66 revisions of q.txt, more than a 50-entry log page; line 10: r69, r39, r2.
+#
+# /srv/svn/props (its own UUID): property changes, for property diffs (checked
+# against svn diff -c and svn proplist):
+#   r1  mkdir trunk
+#   r2  add p.txt (svn:eol-style native, svn:keywords Id, note: two lines, list: a–g,
+#       one per line) and q.txt (no properties)
+#   r3  p.txt properties only: svn:eol-style native -> LF, svn:executable added, list line d edited
+#   r4  p.txt: text edited, note deleted          r5  p.txt: text only
+#   r6  svn:ignore on trunk (only a folder's property)
+#   r7  p.txt: bin (a value that isn't UTF-8), empty (an empty value)
+#   r8  p.txt renamed to r.txt, svn:mime-type set on it
+#   r9  color on q.txt and r.txt, svn:ignore on trunk changed (properties only)
 set -eu
 export LC_ALL=C TZ=UTC
 mkdir -p /srv/svn /srv/expected /tmp/w
@@ -161,6 +173,40 @@ svnlook uuid /srv/svn/edge > $E/edge-uuid.txt
 # What svn blame says each line's last change was, for single-line searches.
 for f in f.txt d.txt r.txt e.txt q.txt; do svn blame --xml $f > $E/edge-blame-$f.xml; done
 svn blame --xml "$SP" > $E/edge-blame-special.xml
+)
+# The props repository (see the top): what svn diff -c and svn proplist say.
+(
+export LC_ALL=C.UTF-8
+P=file:///srv/svn/props
+svnadmin create /srv/svn/props
+svn mkdir -q -m 'p1: layout' $P/trunk --username admin
+svn checkout -q $P/trunk /tmp/w/props
+cd /tmp/w/props
+printf 'one\ntwo\nthree\n' > p.txt
+echo q > q.txt
+svn add -q p.txt q.txt
+svn propset -q svn:eol-style native p.txt
+svn propset -q svn:keywords Id p.txt
+printf 'first\nsecond\n' > /tmp/w/v; svn propset -q note -F /tmp/w/v p.txt
+printf 'a\nb\nc\nd\ne\nf\ng\n' > /tmp/w/v; svn propset -q list -F /tmp/w/v p.txt
+svn commit -q -m 'p2: add' --username alice
+svn propset -q svn:eol-style LF p.txt; svn propset -q svn:executable '*' p.txt
+printf 'a\nb\nc\nd changed\ne\nf\ng\n' > /tmp/w/v; svn propset -q list -F /tmp/w/v p.txt
+svn commit -q -m 'p3: properties only' --username bob
+sed -i 's/^two$/two r4/' p.txt; svn propdel -q note p.txt; svn commit -q -m 'p4: text and a property' --username bob
+echo four >> p.txt; svn commit -q -m 'p5: text only' --username bob
+svn update -q; svn propset -q svn:ignore '*.o' .; svn commit -q -m 'p6: folder property' --username carol
+printf 'x\001\377y' > /tmp/w/v; svn propset -q bin -F /tmp/w/v p.txt; svn propset -q empty '' p.txt
+svn commit -q -m 'p7: binary and empty values' --username carol
+svn update -q; svn move -q p.txt r.txt; svn propset -q svn:mime-type text/plain r.txt; svn commit -q -m 'p8: rename with a property' --username alice
+svn update -q; svn propset -q color red q.txt r.txt; printf '*.o\n*.tmp\n' > /tmp/w/v; svn propset -q svn:ignore -F /tmp/w/v .
+svn commit -q -m 'p9: properties of two files and a folder' --username alice
+svnlook uuid /srv/svn/props > $E/props-uuid.txt
+svn log --xml -v $P > $E/props-log.xml
+for r in 2 3 4 5 6 7 8 9; do svn diff -c $r $P > $E/props-diff-$r.txt; done
+for s in p.txt@2 p.txt@3 p.txt@4 p.txt@5 p.txt@7 r.txt@8 r.txt@9 q.txt@2 q.txt@9; do
+  svn proplist -v --xml "$P/trunk/$s" > "$E/props-list-${s%@*}-${s#*@}.xml"
+done
 )
 echo ok > $E/ready
 chown -R apache:apache /srv/svn

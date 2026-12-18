@@ -23,6 +23,10 @@ export interface Commit {
   oldPath?: string;
   /** Name-status letter(s) for the file in this commit: A, M, D, R087, … (absent for merges on old git). */
   status?: string;
+  /** svn: the commit changed the file's properties (see PropChange). Not set for a folder's history. */
+  props?: PropChange;
+  /** svn: folders whose properties the commit changed (svn:mergeinfo, svn:ignore, …), repository-relative ("" is the root). */
+  propDirs?: string[];
   /**
    * Every file the commit changed (git: against its first parent), once known.
    * svn fills it from the log; git fills it later, a page at a time.
@@ -37,6 +41,13 @@ export interface Commit {
   unpushed?: string;
 }
 
+/**
+ * svn: how a commit changed a file's properties (svn:eol-style, svn:keywords, …):
+ * "only" when the text stayed the same (as against the diff's left side), "also" when
+ * it changed too (or the file is new, so the whole text shows as added).
+ */
+export type PropChange = "only" | "also";
+
 /** One file changed by a commit. Paths are repository-relative, without a leading slash. */
 export interface ChangedFile {
   path: string;
@@ -46,6 +57,8 @@ export interface ChangedFile {
   oldPath?: string;
   /** svn: the revision of the "before" side (rev − 1, or the copy source's revision). git: absent (first parent). */
   fromRev?: string;
+  /** svn: the commit changed the file's properties. */
+  props?: PropChange;
 }
 
 /**

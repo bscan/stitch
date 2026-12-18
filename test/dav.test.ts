@@ -2,9 +2,12 @@
 // and against what the real svn client says about the same repository.
 import * as assert from "assert";
 import * as net from "net";
-import { Commit, fileDiff, previousDiff } from "../src/backend";
+import { Commit, fileDiff, previousDiff, Side } from "../src/backend";
+import { decodeText, formatCommitDiff, SideText } from "../src/history/patch";
+import { Props } from "../src/svn/props";
 import { checkRequest, DavClient, DavError, FileRev, fileRevsBody, parseLogReport, RepoInfo, request, textsOf } from "../src/svn/dav";
-import { SvnSource } from "../src/svn/svnHistory";
+import { SourcePage } from "../src/history/source";
+import { SvnSource, toCommit } from "../src/svn/svnHistory";
 import { mapRepoUrl } from "../src/svn/urlMap";
 import { setLogSink } from "../src/log";
 import { parseXml } from "../src/svn/xml";
@@ -155,12 +158,38 @@ describe("svn history over HTTP (mod_dav_svn in podman)", function () {
     assert.deepStrictEqual((await new SvnSource(client, info, "/wc", "trunk/b.txt", 24).top(50)).incoming?.commits.map((c) => c.rev), ["25"]);
   });
 
+  it("compares with the incoming changes: BASE to HEAD, a file or every file under a folder", async function () {
+    const file = await new SvnSource(client, info, "/wc", "trunk/b.txt", 20).compareIncoming();
+    assert.deepStrictEqual(file, {
+      baseName: "r20",
+      tipName: "r25",
+      changes: [{ left: { kind: "rev", rev: "20", path: "trunk/b.txt" }, right: { kind: "rev", rev: "25", path: "trunk/b.txt" } }],
+    });
+    assert.deepStrictEqual((await new SvnSource(client, info, "/wc", "trunk/b.txt", 25).compareIncoming())?.changes, []);
+    // r9 renamed a.txt to b.txt, r11 edited other.txt; r13–r14 happened on branches/two.
+    const folder = await new SvnSource(client, info, "/wc", "trunk", 8, () => 0, { folder: true }).compareIncoming();
+    assert.deepStrictEqual(
+      folder?.changes.map(({ left, right }) => [left.kind === "rev" ? `${left.path}@${left.rev}` : "-", right.kind === "rev" ? `${right.path}@${right.rev}` : "-"]),
+      [["trunk/a.txt@8", "trunk/b.txt@25"], ["trunk/other.txt@8", "trunk/other.txt@25"]]
+    );
+    await assert.rejects(new SvnSource(client, info, "/wc", "trunk/a.txt", 8).compareIncoming(), /a\.txt isn't at this path in r25/);
+  });
+
   it("says when the file moved on the server after BASE", async function () {
     // A working copy at r8 has trunk/a.txt, which r9 renamed: the path is gone at HEAD.
     const page = await new SvnSource(client, info, "/wc", "trunk/a.txt", 8).top(50);
     assert.deepStrictEqual(page.incoming?.commits, []);
     assert.match(page.incoming?.note ?? "", /a\.txt isn't at this path in r25/);
     assert.strictEqual(page.commits[0].rev, "8");
+  });
+
+  it("history at a changed file's old path starts at its revision without checking for incoming changes", async function () {
+    const source = new SvnSource(client, info, "/wc", "trunk/a.txt", 8, () => 0, { historical: true });
+    const page = await source.top(50);
+    assert.deepStrictEqual(revs(page.commits), [8, 6, 3, 2]);
+    assert.strictEqual(page.incoming, undefined);
+    assert.strictEqual(await requestsDuring(() => source.needsReload()), 0);
+    assert.notStrictEqual(source.key, new SvnSource(client, info, "/wc", "trunk/a.txt", 8).key);
   });
 
   it("knows when the server has new revisions", async function () {
@@ -320,6 +349,102 @@ describe("svn history over HTTP (mod_dav_svn in podman)", function () {
     // Incoming revisions are filtered too.
     const incoming = await new SvnSource(client, info, "/wc", "trunk/b.txt", 14, () => 0, { filters: { author: { text: "alice" } } }).top(50);
     assert.deepStrictEqual(incoming.incoming?.commits.map((c) => c.rev), ["15"]);
+  });
+
+  it("date filters apply to folders, incoming revisions and one-revision lookups", async function () {
+    const source = (dates: { from?: string; to?: string }, revision?: string) =>
+      new SvnSource(client, info, "/wc", "trunk", 20, () => 0, { folder: true, filters: { dates, revision } });
+    const past = source({ to: "2000-01-01" });
+    const recent = source({ from: "2000-01-01" });
+    assert.notStrictEqual(past.key, recent.key);
+    const excluded = await past.top(50);
+    assert.deepStrictEqual(excluded.commits, []);
+    assert.deepStrictEqual(excluded.incoming?.commits, []);
+    assert.ok(excluded.searched?.scanned);
+    const included = await recent.top(50);
+    assert.strictEqual(included.commits[0].rev, "20");
+    assert.deepStrictEqual(revs(included.incoming!.commits), [25, 24, 23, 22, 21]);
+    assert.deepStrictEqual((await source({ to: "2000-01-01" }, "20").top(50)).commits, []);
+  });
+
+  it("literal searches find introductions and removals, with author, message, date or revision filters", async function () {
+    const other = await client.options(`${server!.base}/svn/other`);
+    const search = (text: string, more = {}) =>
+      new SvnSource(client, other, "/wc", "lines.txt", 7, () => 0, { filters: { text, ...more } });
+    const source = search("line 5");
+    assert.strictEqual(source.searchCap, 1000);
+    assert.notStrictEqual(source.key, search("LINE 5").key);
+    const top = await source.top(50);
+    assert.strictEqual(top.incoming, undefined);
+    assert.strictEqual(top.searched?.scanned, 5);
+    const find = async (text: string, more = {}) => revs((await everything(search(text, more))).commits);
+    assert.deepStrictEqual(await find("line 5"), [5, 1]);
+    assert.deepStrictEqual(await find("LINE 5"), []);
+    assert.deepStrictEqual(await find("line [5]"), []);
+    assert.deepStrictEqual(await find("line "), [5, 1], "a change in the count, even when other occurrences remain");
+    assert.deepStrictEqual(await find("line 5", { author: { text: "bob" }, message: "drop" }), [5]);
+    assert.deepStrictEqual(await find("line 5", { dates: { to: "2000-01-01" } }), []);
+    assert.deepStrictEqual(await find("line 5", { revision: "5" }), [5]);
+    assert.deepStrictEqual(await find("line 5", { revision: "6" }), []);
+  });
+
+  it("literal searches reuse batched deltas across a rename and page boundary, with a GET fallback", async function () {
+    const repo = await client.options(`${server!.base}/svn/edge`);
+    const search = (info: RepoInfo, text: string, file = "trunk/q.txt") =>
+      everything(new SvnSource(client, info, "/wc", file, 90, () => 0, { filters: { text } }));
+    const gets = await requestsDuring(async () => {
+      const result = await search(repo, " r39");
+      assert.deepStrictEqual(revs(result.commits), [39]);
+      assert.strictEqual(result.commits[0].path, "trunk/p.txt");
+      assert.strictEqual(result.scanned, 66);
+    }, /^GET /);
+    assert.strictEqual(gets, 0);
+    assert.deepStrictEqual(revs((await search({ ...repo, reverseFileRevs: false }, " r39")).commits), [39]);
+    assert.deepStrictEqual(revs((await search(repo, "line ", "trunk/e.txt")).commits), [23, 2], "emptying the file removes text");
+    assert.deepStrictEqual(revs((await search(repo, "binary", "trunk/bin.dat")).commits), []);
+    assert.deepStrictEqual(revs((await search(repo, "line ", "trunk/mix.txt")).commits), [2], "skip binary comparisons");
+  });
+
+  it("filters to one revision: on the file's line of history (its path then) or the folder's, incoming too", async function () {
+    const file = (rev: string, peg = 25, more = {}) =>
+      everything(new SvnSource(client, info, "/wc", "trunk/b.txt", peg, () => 0, { filters: { revision: rev, ...more } }));
+    // r3 edited a.txt, renamed to b.txt in r9.
+    const r3 = await file("3");
+    assert.deepStrictEqual(revs(r3.commits), [3]);
+    assert.strictEqual(r3.commits[0].path, "trunk/a.txt");
+    assert.strictEqual(r3.scanned, 0, "asked for, not searched");
+    const all = logRevs((await server!.expected("log-b.xml")).toString());
+    const missing = [...Array(26).keys()].find((n) => n > 0 && !all.some((w) => w.rev === n))!;
+    assert.deepStrictEqual(revs((await file(String(missing))).commits), [], `r${missing} didn't change the file`);
+    assert.deepStrictEqual(revs((await file("3", 25, { author: { text: "nobody" } })).commits), []);
+    // After BASE: in the incoming list, not the history.
+    const incoming = await new SvnSource(client, info, "/wc", "trunk/b.txt", 14, () => 0, { filters: { revision: "15" } }).top(50);
+    assert.deepStrictEqual([revs(incoming.commits), incoming.incoming?.commits.map((c) => c.rev)], [[], ["15"]]);
+    // With lines: kept only if it changed them.
+    const lines = { lines: { range: { start: 2, end: 4 }, editor: { start: 2, end: 4 }, uncommitted: false } };
+    assert.deepStrictEqual(revs((await file("10", 25, lines)).commits), [10]);
+    assert.deepStrictEqual(revs((await file("17", 25, lines)).commits), []);
+    // A folder: r13 copied trunk to branches/two.
+    const folder = (rev: string) => everything(new SvnSource(client, info, "/wc", "branches/two", 25, () => 0, { folder: true, filters: { revision: rev } }));
+    const want = logRevs((await server!.expected("log-two.xml")).toString()).map((w) => w.rev);
+    for (const rev of want) {
+      const { commits } = await folder(String(rev));
+      assert.deepStrictEqual(revs(commits), [rev]);
+      assert.strictEqual(commits[0].path, rev < 13 ? "trunk" : "branches/two");
+    }
+    const notThere = [...Array(26).keys()].find((n) => n > 0 && n <= 25 && !want.includes(n));
+    if (notThere) assert.deepStrictEqual(revs((await folder(String(notThere))).commits), []);
+  });
+
+  it("follows the copy source at its recorded revision, even if the path was reused", async function () {
+    const repo = await client.options(`${server!.base}/svn/edge`);
+    const find = async (file: string, revision: string) =>
+      (await new SvnSource(client, repo, "/wc", file, 90, () => 0, { filters: { revision } }).top(50)).commits;
+    // r8 replaced trunk/f with a branch copy, and r11 restored d from r3.
+    assert.deepStrictEqual((await find("trunk/f.txt", "6")).map((c) => c.path), ["branches/b/f.txt"]);
+    assert.deepStrictEqual(revs(await find("trunk/f.txt", "3")), [3]);
+    assert.deepStrictEqual(revs(await find("trunk/d.txt", "3")), [3]);
+    assert.deepStrictEqual(await find("trunk/d.txt", "5"), []);
   });
 
   it("follows a line range back through the file's revisions, across a rename", async function () {
@@ -571,9 +696,143 @@ describe("svn history over HTTP (mod_dav_svn in podman)", function () {
     const mix = await sameWithoutFileRevs("trunk/mix.txt", edgeRanges(30));
     for (const [range, found] of mix) assert.deepStrictEqual(found, [21], range);
   });
+  // ---- properties (the props repository, see build-repo.sh) ----
+
+  /** `svn proplist -v --xml` of one target, as name → bytes. */
+  function proplist(xml: string): Props {
+    // No properties: no target at all.
+    const target = parseXml(xml).children.find((c) => c.name === "properties")!.children.find((c) => c.name === "target");
+    return new Map(
+      (target?.children ?? [])
+        .filter((c) => c.name === "property")
+        .map((c) => [c.attrs.name, c.attrs.encoding === "base64" ? Buffer.from(c.text.replace(/\s+/g, ""), "base64") : Buffer.from(c.text)])
+    );
+  }
+
+  it("reads a file's properties at a revision like svn proplist (one-revision file-revs-report)", async function () {
+    const props = await client.options(`${server!.base}/svn/props`);
+    for (const [file, rev] of [["p.txt", 2], ["p.txt", 3], ["p.txt", 4], ["p.txt", 5], ["p.txt", 7], ["r.txt", 8], ["r.txt", 9], ["q.txt", 2], ["q.txt", 9]] as const) {
+      const want = proplist((await server!.expected(`props-list-${file}-${rev}.xml`)).toString());
+      assert.deepStrictEqual(await client.props(props, rev, `trunk/${file}`), want, `${file}@${rev}`);
+    }
+    // p.txt@6: r6 didn't change it, so its properties are r5's (the newest change at or before r6).
+    assert.deepStrictEqual(
+      await client.props(props, 6, "trunk/p.txt"),
+      proplist((await server!.expected("props-list-p.txt-5.xml")).toString())
+    );
+  });
+
+  it("Copy Diff prints property changes exactly like svn diff -c", async function () {
+    const props = await client.options(`${server!.base}/svn/props`);
+    const read = async (side: Side, withProps: boolean): Promise<SideText> => ({
+      side,
+      text: side.kind === "rev" ? decodeText(await client.get(props, Number(side.rev), side.path)) : "",
+      ...(withProps ? { props: side.kind === "rev" ? await client.props(props, Number(side.rev), side.path) : new Map() } : {}),
+    });
+    const copyDiff = async (rev: number) => {
+      const [item] = await client.log(props, "/trunk", rev, { start: rev, end: rev, limit: 1 });
+      const { commit } = toCommit(item, "/trunk", true);
+      const files = await Promise.all(
+        commit.files!.map(async (f) => {
+          const { left, right } = fileDiff(commit, f);
+          return { left: await read(left, !!f.props), right: await read(right, !!f.props) };
+        })
+      );
+      const out = formatCommitDiff({ vcs: "svn", commit, files, folderProps: commit.propDirs });
+      return { commit, body: out.slice(out.indexOf("Index:")) };
+    };
+    // Latin-1, like a value that isn't UTF-8 (r7's bin) is copied: a character per byte.
+    const svnDiff = async (rev: number) => (await server!.expected(`props-diff-${rev}.txt`)).toString("latin1");
+    // Files only (r2: added with properties, r3: properties only, r4: text and a deleted property,
+    // r5: text only, r7: a binary and an empty value).
+    for (const rev of [2, 3, 4, 5, 7]) assert.strictEqual((await copyDiff(rev)).body, await svnDiff(rev), `r${rev}`);
+    // r6: only the folder's property changed: no files, the folder named.
+    const r6 = await copyDiff(6);
+    assert.deepStrictEqual([r6.commit.files, r6.commit.propDirs], [[], ["trunk"]]);
+    // r9: two files' properties, and the folder's, which svn diff prints and Stitch only names.
+    const r9 = await copyDiff(9);
+    const note = "\n(Properties of the folder trunk changed too; Stitch can't show folder properties.)\n";
+    assert.ok(r9.body.endsWith(note));
+    assert.strictEqual(r9.body.slice(0, -note.length), (await svnDiff(9)).replace(/Index: trunk\n[\s\S]*$/, ""));
+    // r8: svn diff prints a rename as a deletion and an addition; Stitch as a move, so only the property set by r8 shows.
+    const r8 = (await copyDiff(8)).body;
+    assert.ok(r8.endsWith("Property changes on: trunk/r.txt\n" + "_".repeat(67) + "\nAdded: svn:mime-type\n## -0,0 +1 ##\n+text/plain\n\\ No newline at end of property\n"), r8);
+  });
+
+  it("history rows say when a revision changed only the file's properties, or them too", async function () {
+    const props = await client.options(`${server!.base}/svn/props`);
+    const file = await allPages(new SvnSource(client, props, "/wc", "trunk/r.txt", 9), 50);
+    assert.deepStrictEqual(
+      file.map((c) => [Number(c.rev), c.props ?? "-"]),
+      [[9, "only"], [8, "only"], [7, "only"], [5, "-"], [4, "also"], [3, "only"], [2, "also"]]
+    );
+    const folder = await allPages(new SvnSource(client, props, "/wc", "trunk", 9, () => 0, { folder: true }), 50);
+    assert.deepStrictEqual(
+      folder.map((c) => [Number(c.rev), c.props ?? "-", (c.propDirs ?? []).join(",") || "-"]),
+      [[9, "-", "trunk"], [8, "-", "-"], [7, "-", "-"], [6, "-", "trunk"], [5, "-", "-"], [4, "-", "-"], [3, "-", "-"], [2, "-", "-"], [1, "-", "-"]]
+    );
+  });
 });
 
 describe("svn HTTP client without a server", function () {
+  it("counts non-overlapping literals once per revision and skips content outside the date range", async function () {
+    const info: RepoInfo = { rootUrl: "", revRootStub: "", uuid: "", youngest: 4 };
+    const contents = ["", "aa", "aaa", "aaaa", "x"];
+    const reads: number[] = [];
+    const client = new DavClient(() => 1000);
+    client.log = async () => [4, 3, 2, 1].map((rev) => ({
+      rev,
+      date: new Date(2025, 0, rev, 23, 59, 59, 999),
+      paths: [{ action: rev === 1 ? "A" : "M", path: "/a" }],
+      hasChildren: false,
+      subtractive: false,
+      children: [],
+    }));
+    client.get = async (_, rev) => {
+      reads.push(rev);
+      return Buffer.from(contents[rev]);
+    };
+    const source = new SvnSource(client, info, "/wc", "a", 4, () => 0, {
+      filters: { text: "aa", dates: { to: "2025-01-03" } },
+    });
+    assert.deepStrictEqual((await source.top(50)).commits.map((c) => c.rev), ["3", "1"]);
+    assert.deepStrictEqual(reads, [3, 2, 1]);
+  });
+
+  it("ends a date search at the first revision older than the range instead of offering to search further", async function () {
+    // 1000 revisions, one a day from 2023-01-01 (r1) to 2025-09-26 (r1000).
+    const info: RepoInfo = { rootUrl: "", revRootStub: "", uuid: "", youngest: 1000 };
+    const day = (rev: number) => new Date(2023, 0, rev, 12);
+    const client = new DavClient(() => 1000);
+    const asked: number[] = [];
+    client.log = async (_info, _path, _peg, o) => {
+      if (o.end === 0) asked.push(o.start); // not the incoming check
+      const items = [];
+      for (let rev = o.start; rev > o.end && rev >= 1 && items.length < (o.limit ?? Infinity); rev--) {
+        items.push({ rev, date: day(rev), paths: [{ action: rev === 1 ? ("A" as const) : ("M" as const), path: "/a" }], hasChildren: false, subtractive: false, children: [] });
+      }
+      return items;
+    };
+    client.get = async () => Buffer.from("x");
+    client.youngest = async () => 1000; // no incoming revisions
+    const from = (r: number) => `${day(r).getFullYear()}-${String(day(r).getMonth() + 1).padStart(2, "0")}-${String(day(r).getDate()).padStart(2, "0")}`;
+    const dates = { from: from(950), to: from(960) };
+    // Metadata: the page from r1000 reaches r901, past the range, so there's no next page.
+    const meta = await new SvnSource(client, info, "/wc", "a", 1000, () => 0, { filters: { dates } }).top(50);
+    assert.deepStrictEqual(meta.commits.map((c) => c.rev), Array.from({ length: 11 }, (_, i) => String(960 - i)));
+    assert.strictEqual(meta.next, undefined);
+    assert.deepStrictEqual(asked, [1000]);
+    // A text search stops at r949 too, rather than walking on to r1.
+    const text = new SvnSource(client, info, "/wc", "a", 1000, () => 0, { filters: { text: "x", dates } });
+    let page: SourcePage = await text.top(50);
+    let scanned = page.searched?.scanned ?? 0;
+    while (page.next) {
+      page = await text.more(page.next, 50);
+      scanned += page.searched?.scanned ?? 0;
+    }
+    assert.strictEqual(scanned, 51, "r1000 to r950 looked at; r949 is older than the range and ends the search");
+  });
+
   it("times out on a server that never answers", async function () {
     const srv = net.createServer(() => undefined).listen(0, "127.0.0.1");
     await new Promise((r) => srv.once("listening", r));

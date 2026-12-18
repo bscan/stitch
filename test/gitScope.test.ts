@@ -16,6 +16,7 @@ import * as path from "path";
 import { Commit } from "../src/backend";
 import { GitRepo, LogQuery } from "../src/git/gitBackend";
 import { GitSource } from "../src/history/source";
+import { setLogSink } from "../src/log";
 import { buildFixture, Fixture } from "./gitFixture";
 
 const opts = () => ({ gitPath: "git", timeoutMs: 30000 });
@@ -52,8 +53,8 @@ describe("git history scopes and filters (fixture repo)", function () {
         encoding: "utf8",
       }).trim();
     };
-    const commit = (who: string, name: string, msg = name) => {
-      run(who, "commit", "-q", "-m", msg);
+    const commit = (who: string, name: string, msg = name, authored?: Date) => {
+      run(who, "commit", "-q", "-m", msg, ...(authored ? [`--date=${authored.toISOString()}`] : []));
       fx.rev[name] = run(who, "rev-parse", "HEAD");
     };
     const edit = (who: string, file: string, text: string) => {
@@ -68,10 +69,11 @@ describe("git history scopes and filters (fixture repo)", function () {
     run("Alice", "add", "src");
     commit("Alice", "k1", "k1 add src");
     edit("Bob", "h.txt", "k2");
-    commit("Bob", "k2", "k2 fix PROJ-7");
+    // Same local calendar day, different from the committer date.
+    commit("Bob", "k2", "k2 fix PROJ-7", new Date(2024, 2, 10, 0, 0, 0));
     run("Bob", "checkout", "-q", "-b", "F");
     edit("Alice", "src/x.txt", "f1");
-    commit("Alice", "f1", "f1 feature");
+    commit("Alice", "f1", "f1 feature", new Date(2024, 2, 10, 23, 59, 59));
     run("Bob", "checkout", "-q", "main");
     writeFileSync(path.join(dir, "other.txt"), "k3\n");
     run("Bob", "add", "other.txt");
@@ -79,7 +81,7 @@ describe("git history scopes and filters (fixture repo)", function () {
     run("Tester", "merge", "-q", "--no-ff", "F", "-m", "MF merge F");
     fx.rev.MF = run("Tester", "rev-parse", "HEAD");
     edit("Alice", "src/y.txt", "k4");
-    commit("Alice", "k4", "k4 fix proj-7 again");
+    commit("Alice", "k4", "k4 fix proj-7 again", new Date(2024, 2, 11, 0, 0, 0));
     byHash = new Map(Object.entries(fx.rev).map(([k, v]) => [v, k]));
     ({ repo } = await GitRepo.open(dir, opts));
   });
@@ -140,6 +142,105 @@ describe("git history scopes and filters (fixture repo)", function () {
     assert.ok(!got.includes("k2"));
   });
 
+  it("finds literal additions and removals across renames without repeating a page", async function () {
+    const query: LogQuery = { kind: "file", text: "line 20" };
+    const first = await page("h.txt", query, 1);
+    assert.deepStrictEqual(names(first.commits), ["e2"]);
+    assert.strictEqual(first.commits[0].path, "h.txt");
+    const second = await repo.page(first.next!);
+    assert.deepStrictEqual(names(second.commits), ["c0"]);
+    assert.strictEqual(second.commits[0].path, "f.txt");
+    assert.strictEqual(second.next, undefined);
+    for (const text of ["Line 20", "line 2.", "line 20 ", "--output=foo"]) {
+      assert.deepStrictEqual((await page("h.txt", { ...query, text })).commits, [], text);
+    }
+    await assert.rejects(page("src", { ...query, kind: "dir" }), /single file/);
+    await assert.rejects(page("h.txt", { ...query, lines: { start: 2, end: 3 } }), /line filter/);
+  });
+
+  it("finds the current path across multiple renames, including a merge", async function () {
+    assert.deepStrictEqual(await repo.currentFile("HEAD", "h.txt"), { path: "h.txt" });
+    assert.deepStrictEqual(await repo.currentFile("HEAD", "f.txt"), { path: "h.txt" });
+    assert.deepStrictEqual(await repo.currentFile(fx.rev.c6, "f.txt"), { path: "g.txt" });
+    assert.strictEqual(await repo.currentFile("HEAD", "absent.txt"), undefined);
+  });
+
+  it("loads a historical file by its old path and commit without asking about an upstream", async function () {
+    const source = new GitSource(repo, "f.txt", fx.rev.c1);
+    const commands: string[] = [];
+    setLogSink((_, message) => commands.push(message));
+    try {
+      const result = await source.top(10);
+      assert.deepStrictEqual(names(result.commits), ["c1", "c0"]);
+      assert.strictEqual(result.incoming, undefined);
+      assert.strictEqual(await source.moved(), false);
+      assert.ok(!commands.some((cmd) => cmd.includes("@{upstream}")));
+    } finally {
+      setLogSink(() => undefined);
+    }
+  });
+
+  it("keeps -S case-sensitive while combining author, message and revision filters", async function () {
+    const q: LogQuery = { kind: "file", text: "line 20", author: "<TESTER@example.com>", message: "C0" };
+    const query = async (extra: Partial<LogQuery>) => names((await page("h.txt", { ...q, ...extra }, 1)).commits);
+    assert.deepStrictEqual(await query({}), ["c0"]);
+    assert.deepStrictEqual(await query({ text: "LINE 20" }), []);
+    assert.deepStrictEqual(await query({ author: "alice" }), []);
+    assert.deepStrictEqual(await query({ revision: fx.rev.c0 }), ["c0"]);
+    assert.deepStrictEqual(await query({ revision: fx.rev.c0, text: "LINE 20" }), []);
+    assert.deepStrictEqual(await query({ revision: fx.rev.c0, message: "e2" }), []);
+  });
+
+  it("keeps searched code out of the git command log", async function () {
+    const messages: string[] = [];
+    setLogSink((_, message) => messages.push(message));
+    try {
+      await page("h.txt", { kind: "file", text: "private snippet" });
+    } finally {
+      setLogSink(() => undefined);
+    }
+    assert.ok(messages.some((m) => m.includes("-S…")));
+    assert.ok(messages.every((m) => !m.includes("private snippet")));
+  });
+
+  it("uses inclusive local author days for a repository and folder, including branch commits", async function () {
+    const dates = { from: "2024-03-10", to: "2024-03-10" };
+    const first = await page("", { kind: "all", dates }, 1);
+    assert.deepStrictEqual(names(first.commits), ["f1"]);
+    const second = await repo.page(first.next!);
+    assert.deepStrictEqual(names(second.commits), ["k2"]);
+    assert.strictEqual(second.next, undefined);
+    assert.deepStrictEqual(names((await page("src", { kind: "dir", dates })).commits), ["f1"]);
+    assert.deepStrictEqual(names((await page("", { kind: "all", dates, message: "PROJ-7" })).commits), ["k2"]);
+    assert.deepStrictEqual(names((await page("", { kind: "all", dates, revision: fx.rev.k4 })).commits), []);
+    assert.deepStrictEqual(names((await page("", { kind: "all", dates, revision: fx.rev.f1 })).commits), ["f1"]);
+    assert.deepStrictEqual(names((await page("src", { kind: "dir", dates: { from: "2024-03-10" } })).commits), ["k4", "f1"]);
+  });
+
+  it("combines dates with text, line and revision filters across file renames", async function () {
+    const q: LogQuery = { kind: "file", dates: { to: "2024-02-01" } };
+    const query = async (extra: Partial<LogQuery>) => names((await page("h.txt", { ...q, ...extra })).commits);
+    assert.deepStrictEqual(await query({ text: "line 26" }), ["c0"]);
+    assert.deepStrictEqual(await query({ lines: { start: 26, end: 26 } }), ["c0"]);
+    assert.deepStrictEqual(await query({ revision: fx.rev.k2 }), []);
+    assert.deepStrictEqual(await query({ message: "C1", author: "tester" }), ["cc1", "c1"]);
+    assert.deepStrictEqual(await query({ text: "line 26", dates: { from: "2024-03-10" } }), ["k2"]);
+    const first = await page("h.txt", { ...q, message: "C1" }, 1);
+    assert.deepStrictEqual(names(first.commits), ["cc1"]);
+    assert.deepStrictEqual(names((await repo.page(first.next!)).commits), ["c1"]);
+  });
+
+  it("keeps flat text and date searches separate in the view cache", async function () {
+    const text = new GitSource(repo, "h.txt", "HEAD", { kind: "file", text: "line 20" });
+    assert.ok(text.flat);
+    assert.strictEqual((await text.top(1)).incoming, undefined);
+    assert.notStrictEqual(text.key, new GitSource(repo, "h.txt", "HEAD", { kind: "file", text: "line 26" }).key);
+    const dated = new GitSource(repo, "", "HEAD", { kind: "all", dates: { from: "2024-03-10" } });
+    assert.ok(dated.flat);
+    assert.strictEqual(await dated.filterCounts(), undefined);
+    assert.notStrictEqual(dated.key, new GitSource(repo, "", "HEAD", { kind: "all", dates: { from: "2024-03-11" } }).key);
+  });
+
   it("follows lines back through renames and onto branches (-L), with each row's path", async function () {
     const { commits } = await page("h.txt", { kind: "file", lines: { start: 2, end: 6 } });
     assert.deepStrictEqual(names(commits), ["d1", "a1", "c1", "c0"]);
@@ -147,6 +248,49 @@ describe("git history scopes and filters (fixture repo)", function () {
     assert.deepStrictEqual(commits.map((c) => c.oldPath), ["f.txt", "f.txt", "f.txt", undefined]);
     // Line 26 was changed by k2 only (since c0).
     assert.deepStrictEqual(names((await page("h.txt", { kind: "file", lines: { start: 26, end: 26 } })).commits), ["k2", "c0"]);
+  });
+
+  it("filters to one commit: in the scope's history (renames, lines and branches included) and passing the other filters", async function () {
+    const short = (n: string) => fx.rev[n].slice(0, 7);
+    assert.deepStrictEqual(names((await page("src", { kind: "dir", revision: short("f1") })).commits), ["f1"]);
+    assert.deepStrictEqual(names((await page("", { kind: "all", revision: fx.rev.k2 })).commits), ["k2"]);
+    assert.deepStrictEqual(names((await page("src", { kind: "dir", revision: short("k2") })).commits), [], "k2 didn't change src");
+    const renamed = (await page("h.txt", { kind: "file", revision: short("c1") })).commits;
+    assert.deepStrictEqual(names(renamed), ["c1"]);
+    assert.deepStrictEqual(renamed.map((c) => c.path), ["f.txt"], "the path at that commit, before the rename");
+    assert.deepStrictEqual(names((await page("h.txt", { kind: "file", lines: { start: 2, end: 6 }, revision: short("a1") })).commits), ["a1"]);
+    assert.deepStrictEqual(names((await page("h.txt", { kind: "file", lines: { start: 2, end: 6 }, revision: short("k2") })).commits), []);
+    assert.deepStrictEqual(names((await page("", { kind: "all", revision: short("k2"), author: "alice" })).commits), []);
+    assert.deepStrictEqual(names((await page("", { kind: "all", revision: "deadbeef" })).commits), [], "no such commit");
+    // Not in the walk: k4 is excluded (reachable from itself), f1 isn't reachable from k3.
+    assert.deepStrictEqual(names((await repo.page({ from: "HEAD", path: "", limit: 50, query: { kind: "all", revision: short("k4") } }, [fx.rev.k4])).commits), []);
+    assert.deepStrictEqual(names((await repo.page({ from: fx.rev.k3, path: "", limit: 50, query: { kind: "all", revision: short("f1") } })).commits), []);
+    const src = new GitSource(repo, "", "HEAD", { kind: "all", revision: short("k2") });
+    assert.ok(src.flat);
+    assert.strictEqual(await src.filterCounts(), undefined);
+    assert.notStrictEqual(src.key, new GitSource(repo, "", "HEAD", { kind: "all", revision: short("k3") }).key);
+  });
+
+  it("finds a merge by hash when it changed the scope against its first parent", async function () {
+    const file = async (name: string) => (await page("h.txt", { kind: "file", revision: fx.rev[name] })).commits;
+    for (const name of ["M1", "M2", "M3", "PM", "N"]) {
+      assert.deepStrictEqual(names(await file(name)), [name]);
+    }
+    const [rename] = await file("M3");
+    assert.deepStrictEqual([rename.oldPath, rename.path], ["g.txt", "h.txt"]);
+    assert.deepStrictEqual(names(await file("e2")), ["e2"], "the edit after the rename on the branch");
+    assert.deepStrictEqual(await file("MB"), [], "only the second parent differs");
+    assert.deepStrictEqual(names((await page("src", { kind: "dir", revision: fx.rev.MF })).commits), ["MF"]);
+    assert.deepStrictEqual((await page("src", { kind: "dir", revision: fx.rev.M1 })).commits, []);
+  });
+
+  it("checks the requested commit's author and message without filtering out later renames", async function () {
+    const query: LogQuery = { kind: "file", revision: fx.rev.c1, author: "<tester@example.com>", message: "C1" };
+    const { commits } = await page("h.txt", query);
+    assert.deepStrictEqual(names(commits), ["c1"]);
+    assert.strictEqual(commits[0].path, "f.txt");
+    assert.deepStrictEqual((await page("h.txt", { ...query, author: "bob" })).commits, []);
+    assert.deepStrictEqual((await page("h.txt", { ...query, message: "c2" })).commits, []);
   });
 
   it("pages flat lists with --skip", async function () {

@@ -118,15 +118,20 @@ describe("read-only guarantee", function () {
     const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
     const commands = (pkg.contributes.commands as { command: string }[]).map((c) => c.command).sort();
     assert.deepStrictEqual(commands, [
+      "stitch.back",
       "stitch.clear",
+      "stitch.compareIncoming",
+      "stitch.copyCommitHash",
       "stitch.copyDiff",
       "stitch.copyRevision",
       "stitch.diffFile",
+      "stitch.diffProperties",
       "stitch.diffWithPrevious",
       "stitch.diffWithWorking",
       "stitch.fetch", // the one write: see the next test
       "stitch.filter",
       "stitch.filterActive",
+      "stitch.forward",
       "stitch.loadMore",
       "stitch.onlyAuthor",
       "stitch.openChanges",
@@ -136,6 +141,7 @@ describe("read-only guarantee", function () {
       "stitch.refresh",
       "stitch.revertChange", // edits the editor buffer only: see the next test
       "stitch.searchFurther",
+      "stitch.showFileHistory",
       "stitch.showGitHistory",
       "stitch.showHistory",
       "stitch.showSvnHistory",

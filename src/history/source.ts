@@ -6,6 +6,7 @@ import { Commit } from "../backend";
 import { GitRepo, isFlat, LogQuery, PageRequest } from "../git/gitBackend";
 import { log } from "../log";
 import { relativeTime } from "./format";
+import { combineChanges, IncomingCompare } from "./incoming";
 
 export type Level = unknown;
 export type Next = unknown;
@@ -33,25 +34,15 @@ export interface SearchProgress {
   scanned: number;
   /** When the step started (ms since the epoch). */
   started: number;
-  /** `scanned` when the first row was found. */
-  matchedAt?: number;
 }
 
 /**
- * Whether a search step that hasn't filled a page yet keeps going by itself. It stops at
- * `searchCap` or after SEARCH_TIME_MS; before that it goes on while it has looked at fewer
- * than `searchMin` revisions, has found nothing, or is within `searchAfterMatch` of its first match.
+ * Whether a search step that hasn't filled a page yet keeps going by itself: until it has
+ * looked at `searchCap` revisions or SEARCH_TIME_MS has passed.
  */
-export function searchGoesOn(
-  p: SearchProgress,
-  limits: Pick<HistorySource, "searchCap" | "searchMin" | "searchAfterMatch">,
-  now = Date.now()
-): boolean {
+export function searchGoesOn(p: SearchProgress, limits: Pick<HistorySource, "searchCap">, now = Date.now()): boolean {
   if (p.scanned >= (limits.searchCap ?? Infinity)) return false;
-  if (now - p.started >= SEARCH_TIME_MS) return false;
-  if (p.scanned < (limits.searchMin ?? 0)) return true;
-  if (limits.searchAfterMatch === undefined || p.matchedAt === undefined) return true;
-  return p.scanned - p.matchedAt < limits.searchAfterMatch;
+  return now - p.started < SEARCH_TIME_MS;
 }
 
 export interface HistorySource {
@@ -75,16 +66,13 @@ export interface HistorySource {
   readonly flat?: boolean;
   /** Client-side searches (see SourcePage.searched): how many revisions one search step may look at. */
   readonly searchCap?: number;
-  /** Client-side searches: how many revisions one search step looks at before it may stop (see searchGoesOn). */
-  readonly searchMin?: number;
-  /**
-   * Searches that always find something (lines): once a step has its first match, it looks
-   * this many revisions further, since nearby revisions often touched the same lines.
-   * Until then it runs on, up to `searchCap`.
-   */
-  readonly searchAfterMatch?: number;
   /** Filtered histories: how many commits match and how many the scope has, when that's cheap to know. */
   filterCounts?(signal?: AbortSignal): Promise<{ shown: number; total: number } | undefined>;
+  /**
+   * What the incoming commits change together (filters aside): each file from the
+   * working copy's revision to upstream's newest. Undefined when there is no upstream.
+   */
+  compareIncoming?(signal?: AbortSignal): Promise<IncomingCompare | undefined>;
 }
 
 /**
@@ -203,7 +191,7 @@ export class GitSource implements HistorySource {
 
   get key(): string {
     const q = this.query;
-    return `git:${this.ref}:${q.kind}:${this.relPath}` + (isFlat(q) ? `:${JSON.stringify([q.author, q.message, q.lines])}` : "");
+    return `git:${this.ref}:${q.kind}:${this.relPath}` + (isFlat(q) ? `:${JSON.stringify([q.author, q.message, q.lines, q.revision, q.dates, q.text])}` : "");
   }
 
   get scoped(): boolean {
@@ -217,13 +205,16 @@ export class GitSource implements HistorySource {
   /** Folders and the whole repository: rev-list counts what git log lists (two counts per load). */
   async filterCounts(signal?: AbortSignal): Promise<{ shown: number; total: number } | undefined> {
     const q = this.query;
-    if (!this.flat || q.lines || q.kind === "file") return undefined;
+    // rev-list filters by committer date, whereas the view filters by author date.
+    if (!this.flat || q.lines || q.revision || q.dates || q.kind === "file") return undefined;
     const head = await this.repo.resolve(this.ref, signal);
     return this.repo.filterCounts(head, this.relPath, q, signal);
   }
 
   /** Where the ref and its upstream are now (rev-parse only). */
   private async state(signal?: AbortSignal): Promise<GitState> {
+    // A changed-file history starts at an immutable commit. It has no upstream.
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(this.ref)) return { head: this.ref };
     const [head, up] = await Promise.all([
       this.repo.resolve(this.ref, signal).catch(() => ""),
       this.repo.upstream(this.ref, signal).catch(() => undefined),
@@ -264,8 +255,8 @@ export class GitSource implements HistorySource {
     const [page, incoming, unpushed] = await Promise.all([
       // From the resolved commit, so the result matches the state it's remembered under.
       this.repo.page({ from: state.head || this.ref, path: this.relPath, limit, query: this.query }, [], signal),
-      // Incoming commits aren't filtered by lines (their line numbers differ from the branch's).
-      (this.query.lines ? Promise.resolve(undefined) : this.incoming(limit, state, signal)).catch((e) => {
+      // Line and text searches are confined to this branch's file history.
+      (this.query.lines || this.query.text ? Promise.resolve(undefined) : this.incoming(limit, state, signal)).catch((e) => {
         incomingFailed = true;
         if (!signal?.aborted) log.warn(`incoming commits for ${this.relPath}: ${(e as Error).message}`);
         return undefined; // history without the incoming part is still useful
@@ -338,6 +329,27 @@ export class GitSource implements HistorySource {
     if (!up || !head || up.hash === head) return undefined;
     const revs = await this.repo.notIn(head, up.hash, signal);
     return revs.size > 0 ? { revs, upName: up.name, note: `Not on ${up.name} yet (as of the last fetch); a push sends it.` } : undefined;
+  }
+
+  /**
+   * From where the branch and its upstream part (the first parent of the oldest
+   * incoming commit that touches this path: the path is the same there as at the
+   * fork) to the upstream as of the last fetch.
+   */
+  async compareIncoming(signal?: AbortSignal): Promise<IncomingCompare | undefined> {
+    const { up, head } = await this.state(signal);
+    if (!up || !head) return undefined;
+    const commits = await this.repo.incomingChanges(up.hash, head, this.relPath, this.query.kind, signal);
+    const oldest = commits[commits.length - 1];
+    const base = oldest?.parents[0] ?? head;
+    const changes = combineChanges(
+      commits.reverse().map((c) => c.files),
+      base,
+      up.hash
+    );
+    // A root commit has no parent: everything in it is new.
+    const fixed = oldest && !oldest.parents[0] ? changes.map((c) => ({ ...c, left: { kind: "empty" as const, path: c.left.path } })) : changes;
+    return { baseName: base.slice(0, 7), tipName: up.name, changes: fixed };
   }
 
   async more(next: Next, _limit?: number, signal?: AbortSignal): Promise<SourcePage> {

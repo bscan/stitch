@@ -316,6 +316,24 @@ describe("git incoming commits (upstream not in the branch)", function () {
     }
   });
 
+  it("compares with the incoming changes: from where the branch and upstream part to the upstream", async function () {
+    const { GitSource } = await import("../src/history/source");
+    const file = await new GitSource(repo, "f.txt", "HEAD").compareIncoming();
+    assert.deepStrictEqual(file, {
+      baseName: revs.c1.slice(0, 7),
+      tipName: "origin/main",
+      changes: [{ left: { kind: "rev", rev: revs.c1, path: "f.txt" }, right: { kind: "rev", rev: revs.u3, path: "f.txt" } }],
+    });
+    const all = await new GitSource(repo, "", "HEAD", { kind: "all" }).compareIncoming();
+    assert.deepStrictEqual(all?.changes.map((c) => c.right.path), ["f.txt", "other.txt"]);
+    assert.strictEqual((await repo.show(revs.u3, "f.txt")).toString(), "c1\nu1\ns1\n");
+    // Filters don't narrow it; no upstream: nothing to compare with.
+    assert.strictEqual((await new GitSource(repo, "f.txt", "HEAD", { kind: "file", author: "nobody" }).compareIncoming())?.changes.length, 1);
+    assert.strictEqual(await new GitSource(repo, "f.txt", revs.c1).compareIncoming(), undefined);
+    // u3 committed other.txt for the first time: new upstream.
+    assert.deepStrictEqual((await new GitSource(repo, "other.txt", "HEAD").compareIncoming())?.changes.map((c) => c.left), [{ kind: "empty", path: "other.txt" }]);
+  });
+
   it("has no incoming section without an upstream (a hash, a remote ref) or when up to date", async function () {
     assert.deepStrictEqual(await repo.upstream("HEAD"), { name: "origin/main", hash: revs.u3 });
     assert.deepStrictEqual(await repo.upstream("main"), { name: "origin/main", hash: revs.u3 });

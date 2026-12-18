@@ -6,12 +6,14 @@
 // The file's path is tracked through copies and renames using the changed paths,
 // so every row knows the path and revision of the file before it changed.
 import * as path from "path";
-import { ChangedFile, Commit } from "../backend";
+import { ChangedFile, Commit, PropChange } from "../backend";
 import { decodeText, LineSpan, mapRange } from "../history/patch";
-import { Filters, matchesFilters } from "../history/scope";
+import { dateBounds, Filters, hasFilters, matchesFilters } from "../history/scope";
+import { combineChanges, IncomingCompare } from "../history/incoming";
 import { HistorySource, Incoming, Level, Next, SourcePage, TopPage } from "../history/source";
 import { log } from "../log";
 import { ChangedPath, DavClient, DavError, FileRev, LogItem, RepoInfo } from "./dav";
+import { Props } from "./props";
 import { applySvndiff } from "./svndiff";
 
 interface At {
@@ -29,6 +31,8 @@ interface Located {
 
 /** How old a youngest-revision answer may be for the incoming list (ms). */
 export const RECENT_YOUNGEST_MS = 60_000;
+/** Compare with incoming changes: the most revisions after BASE whose changed files are combined. */
+const COMPARE_REVS = 5000;
 
 const isUnder = (p: string, dir: string) => dir === "/" || p.startsWith(dir + "/");
 
@@ -96,6 +100,39 @@ export function svnDisplayPath(root: string, localFile: string, reposPath: strin
   return "/" + side;
 }
 
+/**
+ * Whether the copy of `from` to `to` in `item` is how a merge brought a file in: a
+ * parent folder of `to` had its properties changed (svn:mergeinfo, the merge target)
+ * and `from` lies outside that folder (the merge source). svn merge records a file
+ * the branch added as a copy from the branch at the revision that added it, with any
+ * later branch edits merged on top (`svn merge -c4`, then `-c6`: "A /trunk/new.txt
+ * (from /branches/b/new.txt:4)"), so a diff against the copy source would show only
+ * those edits.
+ */
+function mergedIn(item: LogItem, to: string, from: string): boolean {
+  return item.paths.some(
+    (d) => d.propMods === true && d.path !== "/" && isUnder(to, d.path) && from !== d.path && !isUnder(from, d.path)
+  );
+}
+
+/**
+ * How a revision changed a file's properties (see PropChange). svn's flags compare
+ * with the node's predecessor (a copy: its source), which is the diff's left side;
+ * a new file (`status` A) has no left side, so its whole text shows as changed.
+ */
+function propChange(c: ChangedPath | undefined, status: string): PropChange | undefined {
+  if (c?.propMods !== true) return undefined;
+  return c.textMods === false && status !== "A" && status !== "D" ? "only" : "also";
+}
+
+/** Folders whose properties a revision changed (svn:mergeinfo, svn:ignore, …), repository-relative and sorted. */
+export function propDirs(item: LogItem): string[] {
+  return item.paths
+    .filter((c) => c.kind === "dir" && c.propMods === true && c.action !== "D")
+    .map((c) => strip(c.path))
+    .sort((a, b) => a.localeCompare(b));
+}
+
 /** At most this many of a revision's changed files are kept per row (a big merge or import lists thousands). */
 export const MAX_FILES = 100;
 
@@ -114,29 +151,58 @@ export function changedFiles(item: LogItem, keep?: string, max = Infinity, folde
     if (c.kind === "dir") continue;
     if (c.action === "D" && moved.has(c.path)) continue;
     const copied = (c.action === "A" || c.action === "R") && c.copyFromPath && c.copyFromRev !== undefined;
-    if (copied) {
+    if (copied && !moved.has(c.copyFromPath!) && mergedIn(item, c.path, c.copyFromPath!)) {
+      // Brought in by a merge: what changed on the target is a new file (or, replacing
+      // one, a new text of it), not the difference from the branch's copy (see mergedIn).
+      // svn's flags compare with the branch's copy, not the target's old file: "also", never "only".
+      const props = propChange(c, "A");
       files.push({
         path: strip(c.path),
-        status: moved.has(c.copyFromPath!) ? "R" : "C",
+        status: c.action === "R" ? "M" : "A",
+        fromRev: String(item.rev - 1),
+        ...(props ? { props } : {}),
+      });
+      continue;
+    }
+    if (copied) {
+      const status = moved.has(c.copyFromPath!) ? "R" : "C";
+      const props = propChange(c, status);
+      files.push({
+        path: strip(c.path),
+        status,
         oldPath: strip(c.copyFromPath!),
         fromRev: String(c.copyFromRev),
+        ...(props ? { props } : {}),
       });
       continue;
     }
     // Edited where a parent folder was copied to in this revision: diff against the
     // copy source, and call it moved/copied like toCommit() does.
     const parent = c.action === "M" ? parentAdd(adds, c.path) : undefined;
-    if (parent?.copyFromPath && parent.copyFromRev !== undefined) {
+    if (
+      parent?.copyFromPath &&
+      parent.copyFromRev !== undefined &&
+      !moved.has(parent.copyFromPath) &&
+      mergedIn(item, parent.path, parent.copyFromPath)
+    ) {
+      // In a folder a merge brought in: new on the target, like a merged file above.
+      const props = propChange(c, "A");
+      files.push({ path: strip(c.path), status: "A", fromRev: String(item.rev - 1), ...(props ? { props } : {}) });
+    } else if (parent?.copyFromPath && parent.copyFromRev !== undefined) {
+      const status = moved.has(parent.copyFromPath) ? "R" : "C";
+      const props = propChange(c, status);
       files.push({
         path: strip(c.path),
-        status: moved.has(parent.copyFromPath) ? "R" : "C",
+        status,
         oldPath: strip(parent.copyFromPath + c.path.slice(parent.path.length)),
         fromRev: String(parent.copyFromRev),
+        ...(props ? { props } : {}),
       });
     } else {
       // "R" in svn's log is "replaced": without history that's a new file.
       const status = c.action === "M" ? "M" : c.action === "D" ? "D" : "A";
-      files.push({ path: strip(c.path), status, fromRev: String(item.rev - 1) });
+      const props = propChange(c, status);
+      files.push({ path: strip(c.path), status, fromRev: String(item.rev - 1), ...(props ? { props } : {}) });
     }
   }
   files.sort((a, b) => a.path.localeCompare(b.path));
@@ -158,8 +224,8 @@ export function changedFiles(item: LogItem, keep?: string, max = Infinity, folde
   return { files: kept, total };
 }
 
-/** Revisions that changed the file's properties but not its text (no need to GET them in a line search). */
-const propsOnly = new WeakSet<Commit>();
+/** Revisions that didn't change the file's text (properties, a move): no need to GET them in a line search. */
+const sameText = new WeakSet<Commit>();
 
 /** `folder`: `p` is a folder (a folder's history), whose own files are kept when a big revision is trimmed. */
 export function toCommit(item: LogItem, p: string, folder = false): { commit: Commit; before?: At } {
@@ -174,6 +240,8 @@ export function toCommit(item: LogItem, p: string, folder = false): { commit: Co
   else if (loc.src && loc.src.path !== p) status = loc.renamed ? "R" : "C";
   else status = "M";
   const { files, total } = changedFiles(item, p, MAX_FILES, folder);
+  const props = folder ? undefined : propChange(item.paths.find((c) => c.path === p), status);
+  const dirs = propDirs(item);
   const commit: Commit = {
     rev: String(item.rev),
     shortRev: `r${item.rev}`,
@@ -189,10 +257,12 @@ export function toCommit(item: LogItem, p: string, folder = false): { commit: Co
     path: strip(p),
     oldPath: before && before.rev > 0 ? strip(before.path) : undefined,
     status,
+    ...(props ? { props } : {}),
+    ...(dirs.length ? { propDirs: dirs } : {}),
     files,
     ...(total > files.length ? { filesTotal: total } : {}),
   };
-  if (item.paths.find((c) => c.path === p)?.textMods === false) propsOnly.add(commit);
+  if (item.paths.find((c) => c.path === p)?.textMods === false) sameText.add(commit);
   return { commit, before: before && before.rev > 0 ? before : undefined };
 }
 
@@ -200,37 +270,50 @@ export function toCommit(item: LogItem, p: string, folder = false): { commit: Co
 export interface SvnQuery {
   /** A folder's history (also a working copy's: its root folder): rows list every file they changed. */
   folder?: boolean;
-  /** Author and message are matched here, page by page; lines are followed revision by revision. */
+  /** History opened from a changed file at a fixed revision, independent of the current working copy. */
+  historical?: boolean;
+  /** Metadata is matched page by page; line and text searches also compare file contents. */
   filters?: Filters;
 }
 
-/** Revisions per log request when searching by author or message. */
+/** Revisions per log request when searching by author, message or date. */
 const SCAN_PAGE = 100;
-/** How many revisions one search step (until "Search further") may look at: author or message… */
+/** How many revisions one search step (until "Search further") may look at: author, message or date… */
 export const SCAN_CAP = 1000;
-/** …and lines, where each revision costs a text (a delta, or a GET on servers without file-revs). A line search always finds the revision that added the lines, so this is only a safety limit… */
+/** …and lines or text, where each revision costs a text (a delta, or a GET on servers without file-revs). A line search ends by itself once it has traced the lines to the revision that added them; this only bounds a step. */
 export const LINES_CAP = 1000;
-/** A line search looks at least this many revisions per step (4 file-revs-reports, or 200 GETs: about 3 s at 14 ms each)… */
-export const LINES_MIN = 200;
-/** …and, past that, this many after its first match (related changes tend to be close together). */
-export const LINES_AFTER_MATCH = 20;
-/** Revisions a line search looks at per page (the view shows progress in between). */
+/** Revisions a line or text search looks at per step (the view shows progress in between). */
 const LINES_STEP = 5;
 
-/** Paging state: the next log page, or a line search in progress (kept in the source, by id). */
+/** Paging state: the next log page, or a line or text search in progress (kept in the source, by id). */
 interface SvnNext {
   at?: At;
   walk?: number;
 }
 
-/** A line search: the revisions not looked at yet, the file's text in the newest of them, and the lines. */
-interface Walk {
+/** As the walk moves back, carry the previous revision's text (lines) or only its match count (text). */
+type Walk = {
   queue: Commit[];
   at?: At;
-  text?: string;
-  range: LineSpan;
   /** The texts of the queue's revisions and their predecessors, from one file-revs-report per log page. */
   texts?: PageTexts;
+} & ({ kind: "lines"; range: LineSpan; text?: string } | { kind: "text"; needle: string; count?: number | null });
+
+/**
+ * Whether a revision is older than the date filter's first day. svn revision dates rise
+ * with the revision number, so once a search reaches one, nothing older can match.
+ */
+function beforeDates(c: Commit, f: Filters): boolean {
+  const from = f.dates?.from ? dateBounds(f.dates).from : undefined;
+  return from !== undefined && c.date.getTime() / 1000 < from;
+}
+
+/** Like git log -S: non-overlapping, case-sensitive literal matches. Binary content has no count. */
+function occurrences(text: string | undefined, needle: string): number | null {
+  if (text === undefined) return null;
+  let count = 0;
+  for (let i = text.indexOf(needle); i >= 0; i = text.indexOf(needle, i + needle.length)) count++;
+  return count;
 }
 
 /**
@@ -287,7 +370,7 @@ export class PageTexts {
   }
 }
 
-/** Per client: repository roots whose server failed a file-revs-report; line searches there GET each revision instead. */
+/** Per client: repository roots whose server failed a file-revs-report; content searches there GET each revision instead. */
 const noFileRevs = new WeakMap<DavClient, Set<string>>();
 const failedRoots = (client: DavClient) => {
   let set = noFileRevs.get(client);
@@ -340,7 +423,7 @@ export class SvnSource implements HistorySource {
     readonly query: SvnQuery = {}
   ) {}
 
-  /** Line searches in progress, by the id in SvnNext.walk. */
+  /** Line and text searches in progress, by the id in SvnNext.walk. */
   private readonly walks = new Map<number, Walk>();
   private walkIds = 0;
 
@@ -354,15 +437,9 @@ export class SvnSource implements HistorySource {
 
   get searchCap(): number | undefined {
     const f = this.filters;
-    return f.lines ? LINES_CAP : f.author || f.message ? SCAN_CAP : undefined;
-  }
-
-  get searchMin(): number | undefined {
-    return this.filters.lines ? LINES_MIN : undefined;
-  }
-
-  get searchAfterMatch(): number | undefined {
-    return this.filters.lines ? LINES_AFTER_MATCH : undefined;
+    if (f.lines) return LINES_CAP;
+    if (f.revision) return undefined;
+    return f.text ? LINES_CAP : f.author || f.message || f.dates ? SCAN_CAP : undefined;
   }
 
   /** The last top(): when, for which limit, and its result or failure. */
@@ -372,8 +449,10 @@ export class SvnSource implements HistorySource {
 
   get key(): string {
     const f = this.filters;
-    const filtered = f.lines || f.author || f.message ? `:${JSON.stringify([f.lines?.range, f.author?.text, f.author?.exact, f.message])}` : "";
-    return `svn:${this.peg}:${this.query.folder ? "dir:" : ""}${this.reposPath}${filtered}`;
+    const filtered = hasFilters(f)
+      ? `:${JSON.stringify([f.lines?.range, f.author?.text, f.author?.exact, f.message, f.revision, f.dates, f.text])}`
+      : "";
+    return `svn:${this.peg}:${this.query.historical ? "historical:" : ""}${this.query.folder ? "dir:" : ""}${this.reposPath}${filtered}`;
   }
 
   private async page(at: At, limit: number, signal?: AbortSignal, end = 0): Promise<SourcePage> {
@@ -414,9 +493,14 @@ export class SvnSource implements HistorySource {
       rowTooltip: "On the server, not in your working copy yet.",
     };
     try {
-      const page = await this.page({ path: "/" + this.reposPath, rev: youngest }, limit, signal, this.peg + 1);
       const f = this.filters;
-      const commits = f.author || f.message ? page.commits.filter((c) => matchesFilters(c, f)) : page.commits;
+      if (f.revision) {
+        const n = Number(f.revision);
+        const found = n > this.peg && n <= youngest ? await this.findRevision({ path: "/" + this.reposPath, rev: youngest }, n, signal) : [];
+        return { ...base, commits: found, truncated: false };
+      }
+      const page = await this.page({ path: "/" + this.reposPath, rev: youngest }, limit, signal, this.peg + 1);
+      const commits = hasFilters(f) ? page.commits.filter((c) => matchesFilters(c, f)) : page.commits;
       return { ...base, commits, truncated: page.next !== undefined };
     } catch (e) {
       if (e instanceof DavError && e.kind === "notFound") {
@@ -426,6 +510,42 @@ export class SvnSource implements HistorySource {
       }
       throw e;
     }
+  }
+
+  /**
+   * BASE ↔ HEAD: every file the revisions after BASE changed (under the folder, or
+   * the file itself, followed through renames), from r{peg} to the youngest revision.
+   * One log request, listing at most COMPARE_REVS revisions.
+   */
+  async compareIncoming(signal?: AbortSignal): Promise<IncomingCompare | undefined> {
+    if (this.query.historical) return undefined;
+    const youngest = await this.client.youngest(this.info, signal, RECENT_YOUNGEST_MS);
+    const names = { baseName: `r${this.peg}`, tipName: `r${youngest}` };
+    if (youngest <= this.peg) return { ...names, changes: [] };
+    const at = "/" + this.reposPath;
+    // A file: the history is of its path at the youngest revision, which is its path at BASE too (or the log fails).
+    const limit = this.query.folder ? COMPARE_REVS : 1;
+    let items: LogItem[];
+    try {
+      items = await this.client.log(this.info, at, youngest, { start: youngest, end: this.peg + 1, limit }, signal);
+    } catch (e) {
+      if (e instanceof DavError && e.kind === "notFound") {
+        throw new Error(`${path.posix.basename(this.reposPath)} isn't at this path in r${youngest} (moved or deleted on the server).`);
+      }
+      throw e;
+    }
+    const base = String(this.peg);
+    const tip = String(youngest);
+    if (!this.query.folder) {
+      const p = strip(this.reposPath);
+      return { ...names, changes: items.length ? [{ left: { kind: "rev", rev: base, path: p }, right: { kind: "rev", rev: tip, path: p } }] : [] };
+    }
+    const dir = strip(this.reposPath);
+    const inside = (p: string) => dir === "" || p === dir || p.startsWith(dir + "/");
+    const perRev = items.map((item) => changedFiles(item).files.filter((f) => inside(f.path) || (f.oldPath !== undefined && inside(f.oldPath))));
+    const changes = combineChanges(perRev.reverse(), base, tip).filter((c) => inside(c.left.path) || inside(c.right.path));
+    const partial = items.length >= COMPARE_REVS ? `Only the newest ${COMPARE_REVS} revisions were looked at for changed files.` : undefined;
+    return { ...names, changes, ...(partial ? { partial } : {}) };
   }
 
   /** Whether the server got new revisions since the history was loaded (cheap: one OPTIONS). */
@@ -442,10 +562,15 @@ export class SvnSource implements HistorySource {
     }
     try {
       const start: At = { path: "/" + this.reposPath, rev: this.peg };
+      const f = this.filters;
       const [page, incoming] = await Promise.all([
-        this.filters.lines ? this.startWalk(start, this.filters.lines.range, signal) : this.step({ at: start }, limit, signal),
-        // Incoming revisions aren't filtered by lines (their line numbers differ from BASE's).
-        this.filters.lines ? undefined : this.incoming(limit, signal),
+        f.lines || f.text
+          ? this.startWalk(start, signal)
+          : f.revision
+            ? this.findRevision(start, Number(f.revision), signal).then((commits) => ({ commits }))
+            : this.step({ at: start }, limit, signal),
+        // Content searches walk back from BASE. A fixed historical path has no local BASE.
+        this.query.historical || f.lines || f.text ? undefined : this.incoming(limit, signal),
       ]);
       const result: TopPage = { ...page, level: undefined, incoming };
       this.last = { at: Date.now(), limit, page: result };
@@ -475,12 +600,12 @@ export class SvnSource implements HistorySource {
     return this.step(next as SvnNext, limit, signal);
   }
 
-  /** The next page: plain, or the next stretch of an author/message search or a line search. */
+  /** The next page: plain, or the next stretch of a metadata or content search. */
   private async step(next: SvnNext, limit: number, signal?: AbortSignal): Promise<SourcePage> {
     if (next.walk !== undefined) return this.walkStep(next.walk, signal);
     const at = next.at!;
     const f = this.filters;
-    if (!f.author && !f.message) {
+    if (!hasFilters(f)) {
       const page = await this.page(at, limit, signal);
       return { commits: page.commits, next: page.next && { at: page.next } };
     }
@@ -488,29 +613,60 @@ export class SvnSource implements HistorySource {
     const last = page.commits[page.commits.length - 1];
     return {
       commits: page.commits.filter((c) => matchesFilters(c, f)),
-      next: page.next && { at: page.next },
+      // Past the date range's first day: the end row, not "Search further back…".
+      next: page.next && !(last && beforeDates(last, f)) ? { at: page.next } : undefined,
       searched: { scanned: page.commits.length, through: last ? `r${last.rev}` : `r${at.rev}` },
     };
   }
 
-  /** Starts a line search at BASE; nothing to search when no line of the range is committed. */
-  private startWalk(at: At, range: LineSpan | undefined, signal?: AbortSignal): Promise<SourcePage> {
-    if (!range) return Promise.resolve({ commits: [] });
-    return this.walkStep(this.saveWalk({ queue: [], at, range }), signal);
+  /**
+   * Ask for the oldest change since n on this path, stopping at a copy. If the
+   * change is later than n, only a copy (including a rename) can lead further back.
+   * This takes one log entry per path, even for a folder with a long history.
+   */
+  private async findRevision(at: At, n: number, signal?: AbortSignal): Promise<Commit[]> {
+    if (!(n > 0) || n > at.rev) return [];
+    try {
+      let cur = at;
+      while (cur.rev >= n) {
+        const opts = { start: n, end: cur.rev, limit: 1, stopOnCopy: true };
+        const [item] = await this.client.log(this.info, cur.path, cur.rev, opts, signal);
+        if (!item) return [];
+        if (item.rev === n) {
+          const { commit } = toCommit(item, cur.path, this.query.folder);
+          return matchesFilters(commit, this.filters) ? [commit] : [];
+        }
+        const { src } = locate(item, cur.path);
+        if (!src || src.rev >= cur.rev) return [];
+        cur = src;
+      }
+      return [];
+    } catch (e) {
+      // Not there at that revision (added later): not in this history.
+      if (e instanceof DavError && e.kind === "notFound") return [];
+      throw e;
+    }
   }
 
-  /**
-   * Looks at the next few revisions of a line search, newest first: each one's text
-   * against its predecessor's (from the page's file-revs-report, else a GET), keeping the revisions that changed the
-   * lines and following the lines back. The search ends when every line was added.
-   */
+  /** Lines must be traced from BASE. A literal at one specific revision only needs that revision and its parent. */
+  private async startWalk(at: At, signal?: AbortSignal): Promise<SourcePage> {
+    const { lines, text, revision } = this.filters;
+    if (text) {
+      const start = revision ? { queue: await this.findRevision(at, Number(revision), signal) } : { queue: [], at };
+      return this.walkStep(this.saveWalk({ kind: "text", needle: text, ...start }), signal);
+    }
+    if (!lines?.range) return { commits: [] };
+    return this.walkStep(this.saveWalk({ kind: "lines", queue: [], at, range: lines.range }), signal);
+  }
+
+  /** Compare each revision with its predecessor, newest first, using one file-revs-report per log page if available. */
   private async walkStep(id: number, signal?: AbortSignal): Promise<SourcePage> {
     const saved = this.walks.get(id);
-    if (!saved) throw new Error("This line search is no longer available; Refresh starts it again.");
+    if (!saved) throw new Error("This search is no longer available; Refresh starts it again.");
     // A copy: the saved state stays valid for a page that is served again (the remembered top()).
     const w: Walk = { ...saved, queue: [...saved.queue] };
     const kept: Commit[] = [];
-    // Author and message filters apply on top of the lines (all filters must match).
+    // All metadata filters apply on top of the line search.
     const keep = (c: Commit) => {
       if (matchesFilters(c, this.filters)) kept.push(c);
     };
@@ -538,27 +694,48 @@ export class SvnSource implements HistorySource {
         const page = await this.page(w.at, 50, signal);
         w.queue = page.commits;
         w.at = page.next as At | undefined;
-        w.texts = await this.pageTexts(w.queue, signal);
+        // For literal text we can skip whole pages when no revisions match the metadata.
+        w.texts = w.kind === "text" && !w.queue.some((c) => matchesFilters(c, this.filters)) ? undefined : await this.pageTexts(w.queue, signal);
         if (w.queue.length === 0) {
           done = true;
           break;
         }
       }
-      const c = w.queue[0];
-      w.text ??= await text(c.rev, c.path);
+      const c = w.queue.shift()!;
+      if (this.filters.revision && Number(c.rev) < Number(this.filters.revision)) {
+        done = true; // past the one revision asked for
+        break;
+      }
+      if (beforeDates(c, this.filters)) {
+        done = true; // older than the date range
+        break;
+      }
       scanned++;
       through = `r${c.rev}`;
+      const before = c.parents[0];
+      if (w.kind === "text") {
+        if (sameText.has(c)) continue; // count stays the same
+        if (!matchesFilters(c, this.filters)) {
+          w.count = undefined; // skipped a potential edit; can't reuse its count
+          continue;
+        }
+        const current = w.count === undefined ? occurrences(await text(c.rev, c.path), w.needle) : w.count;
+        const older = before && c.oldPath !== undefined ? occurrences(await text(before, c.oldPath), w.needle) : 0;
+        if (current !== null && older !== null && current !== older) kept.push(c);
+        w.count = older;
+        continue;
+      }
+      w.text ??= await text(c.rev, c.path);
       if (w.text === undefined) {
         done = true; // binary: lines mean nothing
         break;
       }
-      const before = c.parents[0];
       if (!before || c.oldPath === undefined || c.status === "D") {
         keep(c); // added here: every line of the range comes from this revision
         done = true;
         break;
       }
-      const older = propsOnly.has(c) ? w.text : await text(before, c.oldPath);
+      const older = sameText.has(c) ? w.text : await text(before, c.oldPath);
       if (older === undefined) {
         keep(c); // was binary before
         done = true;
@@ -566,7 +743,6 @@ export class SvnSource implements HistorySource {
       }
       const m = mapRange(w.text, older, w.range);
       if (m.changed) keep(c);
-      w.queue.shift();
       w.text = older;
       if (!m.range) {
         done = true;
@@ -578,7 +754,7 @@ export class SvnSource implements HistorySource {
   }
 
   /**
-   * The texts a log page's line search needs, in one newest-first file-revs-report:
+   * The texts a log page's content search needs, in one newest-first file-revs-report:
    * from the newest revision down to the oldest one's predecessor. Undefined when the
    * server can't send it newest first, or failed before (then each revision is a GET).
    */
@@ -599,14 +775,14 @@ export class SvnSource implements HistorySource {
 
   /**
    * After a failed file-revs-report: this client doesn't ask this repository again, and
-   * its line searches GET each revision. A dropped connection only costs that page its
+   * its content searches GET each revision. A dropped connection only costs that page its
    * report. A timeout counts as a failure: the report is bigger than a GET and would
    * time out again on every page, each time after the full wait.
    */
   private fileRevsFailed(e: unknown): void {
     const transient = e instanceof DavError && e.kind === "unreachable";
     if (!transient) failedRoots(this.client).add(this.info.rootUrl);
-    log.warn(`file-revs-report failed (${(e as Error).message}); ${transient ? "this page fetches" : `line searches on ${this.info.rootUrl} fetch`} each revision instead`);
+    log.warn(`file-revs-report failed (${(e as Error).message}); ${transient ? "this page fetches" : `content searches on ${this.info.rootUrl} fetch`} each revision instead`);
   }
 
   private saveWalk(w: Walk): number {
@@ -660,5 +836,10 @@ export class SvnSource implements HistorySource {
   /** Bytes of the file at a revision. */
   get(rev: string, p: string, keywords = false): Promise<Buffer> {
     return this.client.get(this.info, Number(rev), p, { keywords });
+  }
+
+  /** The file's properties at a revision. */
+  props(rev: string, p: string): Promise<Props> {
+    return this.client.props(this.info, Number(rev), p);
   }
 }

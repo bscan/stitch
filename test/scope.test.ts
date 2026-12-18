@@ -7,12 +7,17 @@ import * as path from "path";
 import { Commit } from "../src/backend";
 import { mapRange, textLines } from "../src/history/patch";
 import {
+  dateBounds,
+  dateRangeText,
   endText,
   filterSummary,
   folderScope,
+  hasFilters,
   isInside,
   matchesFilters,
   normalSpec,
+  parseDateRange,
+  parseRevision,
   releasedBy,
   sameSpec,
   scopeContains,
@@ -117,6 +122,52 @@ describe("history scopes", function () {
     assert.ok(sameSpec({ scope: folderScope("svn", root, root), filters: {} }, wc));
   });
 
+  it("distinguishes text, date bounds and historical starting points in the source cache", function () {
+    const normal = normalSpec(file, "svn", root, "file");
+    const at = { rev: "5", path: "trunk/a.txt", remote: "https://example.org/svn" };
+    const historical = { ...normal, at };
+    assert.ok(!sameSpec(normal, historical));
+    assert.ok(!sameSpec(historical, { ...normal, at: { ...at, rev: "6" } }));
+    assert.ok(!sameSpec(historical, { ...normal, at: { ...at, path: "branches/a.txt" } }));
+    assert.ok(!sameSpec(historical, { ...normal, at: { ...at, remote: "https://example.org/other" } }));
+    const text = { text: "Timeout" };
+    assert.ok(hasFilters(text));
+    assert.ok(!sameSpec({ ...normal, filters: text }, { ...normal, filters: { text: "timeout" } }));
+    const dates = { dates: { from: "2024-01-01" } };
+    assert.ok(hasFilters(dates));
+    assert.ok(!sameSpec({ ...normal, filters: dates }, { ...normal, filters: { dates: { to: "2024-01-01" } } }));
+  });
+
+  it("reads local calendar days and ranges with either end open", function () {
+    assert.deepStrictEqual(parseDateRange("2024-02-29"), { from: "2024-02-29", to: "2024-02-29" });
+    assert.deepStrictEqual(parseDateRange(" 2024-02-29 .. 2024-03-01 "), { from: "2024-02-29", to: "2024-03-01" });
+    assert.deepStrictEqual(parseDateRange("2024-02-29.."), { from: "2024-02-29" });
+    assert.deepStrictEqual(parseDateRange("..2024-03-01"), { to: "2024-03-01" });
+    for (const text of ["2024-02-29", "2024-02-29..2024-03-01", "2024-02-29..", "..2024-03-01"]) {
+      assert.strictEqual(dateRangeText(parseDateRange(text)!), text);
+    }
+    for (const text of ["", "..", "2023-02-29", "2024-4-30", "2024-12-00", "..2024-04-31", "2024-13-01..", "2024-01-02..2024-01-01", "2024-01-01...."]) {
+      assert.strictEqual(parseDateRange(text), undefined, text);
+    }
+  });
+
+  it("includes the entire last local day, even across daylight saving changes", function () {
+    // These are the 23- and 25-hour days when tested in America/New_York.
+    for (const day of ["2024-03-10", "2024-11-03"]) {
+      const dates = parseDateRange(day)!;
+      const start = new Date(day + "T00:00:00").getTime();
+      const end = new Date(day + "T23:59:59.999").getTime();
+      assert.deepStrictEqual(dateBounds(dates), { from: start / 1000, to: Math.floor(end / 1000) });
+      const commit = (ms: number) => ({ date: new Date(ms), subject: "Fix" }) as Commit;
+      assert.ok(!matchesFilters(commit(start - 1), { dates }));
+      assert.ok(matchesFilters(commit(start), { dates, message: "fix" }));
+      assert.ok(matchesFilters(commit(end), { dates }));
+      assert.ok(!matchesFilters(commit(end + 1), { dates }));
+      assert.ok(matchesFilters(commit(start - 1), { dates: { to: day } }));
+      assert.ok(matchesFilters(commit(end + 1), { dates: { from: day } }));
+    }
+  });
+
   it("matches author and message filters like the git side does (any case, part of the text)", function () {
     const c = { author: "Brian Smith", email: "brian@example.com", subject: "Fix the parser", body: "PROJ-12" } as Commit;
     assert.ok(matchesFilters(c, { author: { text: "brian" } }));
@@ -128,11 +179,39 @@ describe("history scopes", function () {
     assert.ok(!matchesFilters(c, { author: { text: "brian" }, message: "nope" }));
   });
 
+  it("reads a revision number (svn) or a hash (git) and matches it", function () {
+    assert.strictEqual(parseRevision(" r1234 ", "svn"), "1234");
+    assert.strictEqual(parseRevision("R007", "svn"), "7");
+    assert.strictEqual(parseRevision("0", "svn"), undefined);
+    assert.strictEqual(parseRevision("abc", "svn"), undefined);
+    assert.strictEqual(parseRevision("ABCDEF1", "git"), "abcdef1");
+    assert.strictEqual(parseRevision("abc", "git"), undefined);
+    assert.strictEqual(parseRevision("--output=x", "git"), undefined);
+    assert.strictEqual(parseRevision("a".repeat(41), "git"), undefined);
+    const svnRev = { rev: "123", author: "brian", email: "", subject: "x", body: "" } as Commit;
+    assert.ok(matchesFilters(svnRev, { revision: "123" }));
+    assert.ok(!matchesFilters(svnRev, { revision: "12" }));
+    assert.ok(!matchesFilters(svnRev, { revision: "123", author: { text: "someone" } }));
+    const gitRev = { rev: "0123456789abcdef0123456789abcdef01234567", author: "b", email: "", subject: "x", body: "" } as Commit;
+    assert.ok(matchesFilters(gitRev, { revision: "0123456" }));
+    assert.ok(matchesFilters(gitRev, { revision: gitRev.rev }));
+    assert.ok(!matchesFilters(gitRev, { revision: "123456" }));
+  });
+
   it("describes filters and the end of a filtered list", function () {
     const f = { author: { text: "<b@x>", exact: true, label: "Brian" }, message: "fix", lines: { editor: { start: 3, end: 5 }, uncommitted: false } };
-    assert.strictEqual(filterSummary(f), "lines 3–5 · author Brian · message “fix”");
+    assert.strictEqual(filterSummary(f, "git"), "lines 3–5 · author Brian · message “fix”");
+    assert.strictEqual(filterSummary({ revision: "1234" }, "svn"), "r1234");
+    assert.strictEqual(filterSummary({ revision: "0123456789abcdef", message: "fix" }, "git"), "0123456 · message “fix”");
+    assert.strictEqual(endText({ revision: "12" }, "svn"), "No revision r12 in this history");
+    assert.strictEqual(endText({ revision: "abcdef12", author: { text: "brian" } }, "git"), "No commit abcdef1 in this history by brian");
     assert.strictEqual(endText({ author: { text: "brian" } }, "git"), "No more commits by brian");
     assert.strictEqual(endText({ lines: { editor: { start: 1, end: 1 }, uncommitted: false } }, "svn"), "No older revisions changed these lines");
+    const text = { text: "timeout = 30", dates: parseDateRange("2024-02-29") };
+    assert.strictEqual(filterSummary(text, "git"), "added or removed “timeout = 30” · on 2024-02-29");
+    assert.strictEqual(endText(text, "svn"), "No more revisions adding or removing “timeout = 30” on 2024-02-29");
+    assert.strictEqual(filterSummary({ dates: { from: "2024-02-01", to: "2024-03-01" } }, "svn"), "from 2024-02-01 through 2024-03-01");
+    assert.strictEqual(endText({ lines: f.lines, dates: { to: "2024-03-01" } }, "git"), "No more commits changing lines 3–5 through 2024-03-01");
   });
 });
 

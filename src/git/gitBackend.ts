@@ -10,13 +10,15 @@
 import { promises as fs } from "fs";
 import * as path from "path";
 import { ChangedFile, Commit } from "../backend";
-import { git, GitOptions } from "./exec";
+import { dateBounds, DateRange, matchesFilters } from "../history/scope";
+import { git, GitError, GitOptions } from "./exec";
 import { LOG_FORMAT, parseLog, toCommits } from "./parse";
 
 /**
  * What a history lists. Without filters, every level is a first-parent walk (the
- * trunk view). With author, message or line filters it is a flat list of every
- * matching commit, branch commits included (`isFlat`), paged with --skip.
+ * trunk view). With filters it is a flat list of every matching commit,
+ * branch commits included (`isFlat`). With a revision it is that one commit,
+ * if it's in the walk and passes the other filters.
  */
 export interface LogQuery {
   /** "file": one file, following renames; "dir": a folder; "all": the whole repository. */
@@ -25,11 +27,17 @@ export interface LogQuery {
   author?: string;
   /** A case-insensitive substring of the message. */
   message?: string;
+  /** Local calendar days, inclusive, applied to the author date shown in the view. */
+  dates?: DateRange;
+  /** File only. A change in the number of occurrences of this case-sensitive literal. */
+  text?: string;
   /** Commits that changed these lines (1-based, as numbered at the starting commit): `-L`, file only. */
   lines?: { start: number; end: number };
+  /** One commit: a hash or its start, lowercase hex only (parseRevision in history/scope.ts). */
+  revision?: string;
 }
 
-export const isFlat = (q: LogQuery | undefined): boolean => !!q && !!(q.author || q.message || q.lines);
+export const isFlat = (q: LogQuery | undefined): boolean => !!q && !!(q.author || q.message || q.lines || q.revision || q.dates || q.text);
 
 export interface PageRequest {
   /** Revision to start from (a ref name or hash). */
@@ -39,7 +47,7 @@ export interface PageRequest {
   limit: number;
   /** Default: one file's trunk history. */
   query?: LogQuery;
-  /** Flat lists: how many matching commits earlier pages had. */
+  /** Flat lists: how many commits earlier pages consumed. */
   skip?: number;
 }
 
@@ -92,6 +100,10 @@ export class GitRepo {
    */
   async page(req: PageRequest, exclude: string[] = [], signal?: AbortSignal): Promise<Page> {
     const q = req.query ?? { kind: "file" };
+    if (q.text && (q.kind !== "file" || q.lines)) throw new Error("Text search requires a single file without a line filter.");
+    if (q.revision) return { commits: await this.revisionCommit(req, q, q.revision, exclude, signal) };
+    if (q.dates && q.kind !== "file") return this.datedPage(req, q, q.dates, exclude, signal);
+    if (q.text || q.dates) return this.fileSearch(req, q, exclude, signal);
     const flat = isFlat(q);
     const args = ["log"];
     if (!flat) args.push("--first-parent");
@@ -117,6 +129,111 @@ export class GitRepo {
       }
     }
     return { commits, next };
+  }
+
+  /**
+   * --skip counts commits before -S checks the diff. Ask for the prefix of matching
+   * rows instead, including one extra to decide whether to offer Load more. Applying
+   * --regexp-ignore-case for author/message would also make -S case-insensitive,
+   * and --grep can hide renames from --follow. Check metadata after the walk.
+   */
+  private async fileSearch(req: PageRequest, q: LogQuery, exclude: string[], signal?: AbortSignal): Promise<Page> {
+    const args = ["log", "--name-status", "-z", `--format=${LOG_FORMAT}`];
+    if (q.lines) args.push(`-L${q.lines.start},${q.lines.end}:${req.path}`);
+    else args.push("--follow");
+    if (q.text) args.push(`-S${q.text}`);
+    const refs = [req.from, ...exclude.map((e) => `^${e}`), "--", ...pathArgs(q, req.path)];
+    const skip = req.skip ?? 0;
+    const author = q.author?.toLowerCase();
+    const filters = { message: q.message, dates: q.dates };
+    let count = skip + req.limit + 1;
+    for (;;) {
+      const raw = parseLog(await this.run([...args, `-n${count}`, ...refs], signal));
+      const rows = toCommits(raw, req.path);
+      const commits: Commit[] = [];
+      for (let i = skip; i < rows.length; i++) {
+        const c = rows[i];
+        if (author && !`${c.author} <${c.email}>`.toLowerCase().includes(author)) continue;
+        if (!matchesFilters(c, filters)) continue;
+        if (commits.length === req.limit) return { commits, next: { ...req, skip: i } };
+        commits.push(c);
+      }
+      if (raw.length < count) return { commits };
+      count = Math.max(256, count * 2);
+    }
+  }
+
+  /**
+   * Git's --since and --until test committer dates, which may differ from the
+   * displayed author dates after a rebase. For folders and repositories scan
+   * just author timestamps and hashes, fetching full messages only for this page.
+   */
+  private async datedPage(req: PageRequest, q: LogQuery, dates: DateRange, exclude: string[], signal?: AbortSignal): Promise<Page> {
+    const { from, to } = dateBounds(dates);
+    const args = ["log", "--format=%at %H", ...filterArgs(q)];
+    const refs = [req.from, ...exclude.map((e) => `^${e}`), "--", ...pathArgs(q, req.path)];
+    const hashes: string[] = [];
+    let skip = req.skip ?? 0;
+    let next: PageRequest | undefined;
+    for (let batch = 4096; ; batch = Math.min(batch * 2, 65536)) {
+      const out = await this.run([...args, `--skip=${skip}`, `-n${batch}`, ...refs], signal);
+      const rows = out.toString("utf8").trim().split("\n");
+      for (const row of rows) {
+        const [time, hash] = row.split(" ");
+        if (hash && (from === undefined || Number(time) >= from) && (to === undefined || Number(time) <= to)) {
+          if (hashes.length === req.limit) {
+            next = { ...req, skip };
+            break;
+          }
+          hashes.push(hash);
+        }
+        skip++;
+      }
+      if (next || rows.length < batch) break;
+    }
+    if (hashes.length === 0) return { commits: [] };
+    const out = await this.run(["log", "--no-walk=unsorted", "-z", `--format=${LOG_FORMAT}`, ...hashes, "--"], signal);
+    return { commits: toCommits(parseLog(out), req.path), next };
+  }
+
+  /**
+   * The revision filter: the commit `rev` names, if the walk from `req.from` (less
+   * `exclude`) has it and it passes the other filters. The walk goes from `req.from`
+   * down to the commit's parents only, so --follow and -L see the renames and line
+   * moves after it (the path or lines at `req.from` may differ from those at the commit).
+   */
+  private async revisionCommit(req: PageRequest, q: LogQuery, rev: string, exclude: string[], signal?: AbortSignal): Promise<Commit[]> {
+    // Hex only (an argument can't start with "-"); unknown or ambiguous: nothing to show.
+    if (!/^[0-9a-f]{4,40}$/.test(rev)) return [];
+    // Test the author and message on the requested commit alone. Applying --grep
+    // to the walk can hide a later rename that --follow needs to see.
+    const lookup = ["log", "--no-walk", "--format=%H %P", ...filterArgs(q), `${rev}^{commit}`, "--"];
+    const result = await this.run(lookup, signal).catch((e) => {
+      if (e instanceof GitError && e.kind === "failed" && /bad revision|unknown revision/.test(e.stderr)) return undefined;
+      throw e;
+    });
+    if (!result) return [];
+    const [hash, ...parents] = result.toString("utf8").trim().split(" ");
+    if (!hash) return [];
+    // Only enable merge diffs when looking for a merge. Otherwise a rename
+    // at a merge can switch --follow away from the path on the merged branch.
+    const mergeOptions: string[] = [];
+    if (parents.length > 1 && !q.lines) {
+      if (q.kind === "file") mergeOptions.push("--diff-merges=first-parent");
+      if (q.kind === "dir") mergeOptions.push("--show-pulls");
+    }
+    const args: string[] = [];
+    if (q.kind === "file" && !q.lines) args.push("--follow");
+    if (q.text) args.push(`-S${q.text}`);
+    if (q.lines) args.push(`-L${q.lines.start},${q.lines.end}:${req.path}`);
+    if (q.kind === "file") args.push("--name-status");
+    args.push("-z", `--format=${LOG_FORMAT}`, req.from, `^${hash}^@`, ...exclude.map((e) => `^${e}`), "--", ...pathArgs(q, req.path));
+    const out = await this.run(["log", ...mergeOptions, ...args], signal).catch((e) => {
+      // Older Git can still find merges on the trunk.
+      if (!(e instanceof GitError) || !/unrecognized argument: --(diff-merges|show-pulls)/.test(e.stderr)) throw e;
+      return this.run(["log", "--first-parent", ...args], signal);
+    });
+    return toCommits(parseLog(out), req.path).filter((c) => c.rev === hash && matchesFilters(c, { dates: q.dates }));
   }
 
   /**
@@ -189,6 +306,45 @@ export class GitRepo {
       );
     }
     return result;
+  }
+
+  /**
+   * The commits on `upstream`'s first-parent line that aren't in `head`, newest first,
+   * with the files each changed against its first parent: only under `path` (a file is
+   * followed through renames; "" with `kind` "all" is the whole repository).
+   */
+  async incomingChanges(
+    upstream: string,
+    head: string,
+    path: string,
+    kind: LogQuery["kind"],
+    signal?: AbortSignal
+  ): Promise<{ rev: string; parents: string[]; files: ChangedFile[] }[]> {
+    const args = ["log", "--first-parent", "-m", "-M", "--name-status", "-z", `--format=${LOG_FORMAT}`];
+    if (kind === "file") args.push("--follow");
+    args.push(upstream, `^${head}`, "--", ...pathArgs({ kind }, path));
+    return parseLog(await this.run(args, signal)).map((raw) => ({
+      rev: raw.hash,
+      parents: raw.parents,
+      files: raw.changes.map((c) => ({ path: c.path, status: c.status.replace(/\d+$/, ""), ...(c.oldPath ? { oldPath: c.oldPath } : {}) })),
+    }));
+  }
+
+  /** Follow a former name forward. A path-limited log sees a move as a
+   * deletion, so ask for that commit's full rename information only then. */
+  async currentFile(ref: string, file: string): Promise<{ path: string; rev?: string } | undefined> {
+    const seen = new Set<string>();
+    while (!seen.has(file)) {
+      seen.add(file);
+      const [last] = (await this.page({ from: ref, path: file, limit: 1 })).commits;
+      if (!last) return undefined;
+      if (last.status !== "D") return { path: file };
+      const files = (await this.changedFiles([last.rev])).get(last.rev);
+      const moved = files?.find((f) => f.status === "R" && f.oldPath === file);
+      if (!moved) return last.parents[0] ? { path: file, rev: last.parents[0] } : undefined;
+      file = moved.path;
+    }
+    return undefined;
   }
 
   /** File content at a revision (raw bytes, no filters). */

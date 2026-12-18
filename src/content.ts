@@ -19,9 +19,11 @@ export interface Spec {
   remote?: string;
   /** svn revisions: expand svn:keywords (for comparing with the working file). */
   keywords?: boolean;
+  /** svn: the file's properties at that side, as a text document, instead of its content. */
+  props?: boolean;
 }
 
-/** Loads the bytes for a spec whose side isn't "empty". */
+/** Loads the bytes for a spec whose side isn't "empty" (or, for properties, any side). */
 export type Loader = (spec: Spec) => Promise<Uint8Array>;
 
 /** URI for one side of a diff. The URI path is the file's real path, so language detection works. */
@@ -29,12 +31,17 @@ export function sideUri(
   vcs: Vcs,
   root: string,
   side: Side,
-  svn?: { remote: string; keywords?: boolean },
+  svn?: { remote: string; keywords?: boolean; props?: boolean },
   /** Path to show for the file; defaults to `side.path` under `root` (right for git and SVN BASE). */
   displayPath = path.join(root, side.path)
 ): vscode.Uri {
   const display = vscode.Uri.file(displayPath).path;
-  const spec: Spec = { vcs, root, side, ...(svn ? { remote: svn.remote, ...(svn.keywords ? { keywords: true } : {}) } : {}) };
+  const spec: Spec = {
+    vcs,
+    root,
+    side,
+    ...(svn ? { remote: svn.remote, ...(svn.keywords ? { keywords: true } : {}), ...(svn.props ? { props: true } : {}) } : {}),
+  };
   return vscode.Uri.from({ scheme: SCHEME, path: display, query: JSON.stringify(spec) });
 }
 
@@ -85,11 +92,12 @@ export class RevisionFileSystem implements vscode.FileSystemProvider {
   }
 
   private async read(uri: vscode.Uri, spec: Spec): Promise<Uint8Array> {
-    if (spec.side.kind === "empty") return new Uint8Array();
+    // A missing file still has a property list to show: none.
+    if (spec.side.kind === "empty" && !spec.props) return new Uint8Array();
     try {
       return await this.load(spec);
     } catch (e) {
-      const where = `${spec.side.path}${spec.side.kind === "rev" ? `@${spec.side.rev}` : " (BASE)"}`;
+      const where = `${spec.side.path}${spec.side.kind === "rev" ? `@${spec.side.rev}` : " (BASE)"}${spec.props ? " (properties)" : ""}`;
       if (isNotFound(e)) {
         log.info(`${where}: not found (${describeError(e)})`);
         throw vscode.FileSystemError.FileNotFound(uri);

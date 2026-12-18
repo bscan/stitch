@@ -108,7 +108,8 @@ export function git(
     return Promise.reject(e);
   }
   const argv = buildArgv(args);
-  const shown = `git ${args.map((a) => (a.startsWith("--format=") ? "--format=…" : a)).join(" ")}`;
+  // A text search can contain a pasted snippet of private source code.
+  const shown = `git ${args.map((a) => a.startsWith("--format=") ? "--format=…" : a.startsWith("-S") ? "-S…" : a).join(" ")}`;
   const start = Date.now();
   return new Promise((resolve, reject) => {
     execFile(
