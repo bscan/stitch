@@ -103,6 +103,19 @@ export function parseRevision(text: string, vcs: VcsKind): string | undefined {
   return /^[0-9a-f]{4,40}$/i.test(t) ? t.toLowerCase() : undefined;
 }
 
+/**
+ * The view with a revision filter set (or removed, with `revision` undefined). A
+ * revision filter always looks at the whole working copy: the scope widens to it,
+ * and the file-only filters (lines, text) and a changed file's starting point go.
+ */
+export function withRevision(spec: HistorySpec, revision: string | undefined): HistorySpec {
+  const { revision: _drop, ...rest } = spec.filters;
+  if (!revision) return { ...spec, filters: rest };
+  const { lines: _lines, text: _text, ...kept } = rest;
+  const { vcs, root } = spec.scope;
+  return { scope: { kind: "workingCopy", vcs, root, path: root }, filters: { ...kept, revision } };
+}
+
 /** "r123", or a hash's first 7 digits. */
 export const revisionText = (rev: string, vcs: VcsKind): string => (vcs === "svn" ? `r${rev}` : rev.slice(0, 7));
 

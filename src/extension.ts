@@ -32,6 +32,7 @@ import {
   scopeName,
   scopesFor,
   specKey,
+  withRevision,
 } from "./history/scope";
 import { EmptySource, GitSource } from "./history/source";
 import { SvnQuickDiff } from "./quickDiff";
@@ -929,7 +930,10 @@ export function activate(context: vscode.ExtensionContext): void {
       ...(filters.author ? { author: authorFor(scope) } : {}),
       ...(filters.message ? { message: filters.message } : {}),
       ...(filters.dates ? { dates: filters.dates } : {}),
-      ...(filters.revision && scope.vcs === cur.scope.vcs && samePath(scope.root, cur.scope.root) ? { revision: filters.revision } : {}),
+      // A revision filter always covers the whole working copy, so a narrower scope drops it.
+      ...(filters.revision && scope.kind === "workingCopy" && scope.vcs === cur.scope.vcs && samePath(scope.root, cur.scope.root)
+        ? { revision: filters.revision }
+        : {}),
       ...(filters.lines && scope.kind === "file" && scope.path === cur.scope.path ? { lines: filters.lines } : {}),
       ...(filters.text && key(scope) === key(cur.scope) ? { text: filters.text } : {}),
     });
@@ -992,7 +996,9 @@ export function activate(context: vscode.ExtensionContext): void {
           const text = await input(
             svn ? "Filter by revision" : "Filter by commit",
             filters.revision && (svn ? `r${filters.revision}` : filters.revision),
-            svn ? "A revision number, like 1234 or r1234." : "A commit hash, or its first 4 or more digits.",
+            svn
+              ? "A revision number, like 1234 or r1234. Searches the whole working copy."
+              : "A commit hash, or its first 4 or more digits. Searches the whole repository.",
             (v) =>
               !v.trim() || parseRevision(v, cur.scope.vcs)
                 ? undefined
@@ -1003,8 +1009,8 @@ export function activate(context: vscode.ExtensionContext): void {
           if (text === undefined) return;
           const revision = parseRevision(text, cur.scope.vcs);
           if (text.trim() && !revision) return;
-          const { revision: _drop, ...rest } = filters;
-          void apply({ ...cur, filters: revision ? { ...rest, revision } : rest }, heldUncommitted);
+          // Widens to the whole working copy (see withRevision).
+          void apply(withRevision(cur, revision), heldUncommitted);
         },
       },
     ];

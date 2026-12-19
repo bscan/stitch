@@ -23,6 +23,7 @@ import {
   scopeContains,
   scopeName,
   scopesFor,
+  withRevision,
 } from "../src/history/scope";
 import { childRepositories, findRepositories } from "../src/repos";
 import { Resolver } from "../src/resolver";
@@ -177,6 +178,20 @@ describe("history scopes", function () {
     assert.ok(matchesFilters(c, { message: "proj-12" }));
     assert.ok(!matchesFilters(c, { message: "proj-13" }));
     assert.ok(!matchesFilters(c, { author: { text: "brian" }, message: "nope" }));
+  });
+
+  it("widens a revision filter to the whole working copy", function () {
+    const root = path.join(tmpdir(), "wc");
+    const file = path.join(root, "src", "a.txt");
+    const spec = {
+      scope: { kind: "file" as const, vcs: "svn" as const, root, path: file },
+      filters: { lines: { range: { start: 1, end: 2 }, editor: { start: 1, end: 2 }, uncommitted: false }, text: "x", message: "fix" },
+      at: { rev: "5", path: "src/a.txt" },
+    };
+    const set = withRevision(spec, "12");
+    assert.deepStrictEqual(set, { scope: { kind: "workingCopy", vcs: "svn", root, path: root }, filters: { message: "fix", revision: "12" } });
+    const cleared = withRevision(set, undefined);
+    assert.deepStrictEqual(cleared, { scope: set.scope, filters: { message: "fix" } });
   });
 
   it("reads a revision number (svn) or a hash (git) and matches it", function () {
